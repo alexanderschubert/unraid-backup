@@ -6,7 +6,7 @@ set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 mkdir -p "$HERE/out"
-docker run --rm -v "$ROOT:/src:ro" -v "$HERE/out:/out" alpine:3.20 sh -ec '
+docker run --rm --platform linux/amd64 -v "$ROOT:/src:ro" -v "$HERE/out:/out" alpine:3.20 sh -ec '
   apk add --no-cache alpine-sdk alpine-conf apk-tools xorriso squashfs-tools mtools dosfstools \
       syslinux grub grub-efi git sudo >/dev/null
   adduser -D -G abuild build && echo "build ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/build
@@ -15,7 +15,7 @@ docker run --rm -v "$ROOT:/src:ro" -v "$HERE/out:/out" alpine:3.20 sh -ec '
   cp /src/rescue/mkimg.unraidrescue.sh /src/rescue/genapkovl-unraidrescue.sh /home/build/aports/scripts/
   chown build /home/build/aports/scripts/*unraidrescue.sh
   mkdir -p /home/build/iso && chown build /home/build/iso
-  su build -c "UB_SRC=/src/app sh /home/build/aports/scripts/mkimage.sh --tag 3.20 --outdir /home/build/iso \
+  su build -c "cd /home/build/aports/scripts && UB_SRC=/src/app sh ./mkimage.sh --tag 3.20 --outdir /home/build/iso \
       --arch x86_64 --profile unraidrescue \
       --repository https://dl-cdn.alpinelinux.org/alpine/v3.20/main \
       --repository https://dl-cdn.alpinelinux.org/alpine/v3.20/community"
