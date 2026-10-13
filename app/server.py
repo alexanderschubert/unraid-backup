@@ -17,6 +17,7 @@ from urllib.parse import urlparse, parse_qs
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import engine  # noqa: E402
+import notify  # noqa: E402
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 MODE = engine.env("UB_MODE", "docker")                  # docker | rescue
@@ -41,7 +42,7 @@ def load_config():
     try:
         with open(CONFIG_FILE) as f:
             saved = json.load(f)
-        for k in ("destination", "compression", "retention", "stop_containers", "stop_vms", "schedule"):
+        for k in ("destination", "compression", "retention", "stop_containers", "stop_vms", "schedule", "notify"):
             if k in saved:
                 cfg[k] = saved[k]
         if isinstance(saved.get("share"), dict):
@@ -101,6 +102,22 @@ def sanitize_config(c):
         if new["enabled"]:
             validate_share(new)
         cfg["share"] = new
+    nt = c.get("notify")
+    if isinstance(nt, dict):
+        old = {t.get("id"): t for t in cfg["notify"].get("targets", [])}
+        targets = []
+        for t in nt.get("targets", [])[:10]:
+            if not isinstance(t, dict) or t.get("type") not in notify.TYPES:
+                continue
+            tid = re.sub(r"[^a-z0-9_-]", "", str(t.get("id", "")).lower())[:24] or "t%d" % (len(targets) + 1)
+            new = {"id": tid, "type": t["type"], "name": str(t.get("name", ""))[:40]}
+            for fld in notify.FIELDS[t["type"]]:
+                v = str(t.get(fld, "")).strip()[:300]
+                if fld in notify.SECRETS and not v:
+                    v = old.get(tid, {}).get(fld, "")
+                new[fld] = v
+            targets.append(new)
+        cfg["notify"] = {"on_success": bool(nt.get("on_success")), "on_error": bool(nt.get("on_error")), "targets": targets}
     s = c.get("schedule")
     if isinstance(s, dict) and re.match(r"^\d{2}:\d{2}$", str(s.get("time", ""))):
         cfg["schedule"] = {"enabled": bool(s.get("enabled")), "time": s["time"],
@@ -122,6 +139,37 @@ def sanitize_config(c):
         if items:
             cfg["items"] = items
     return cfg
+
+
+# --------------------------------------------------------------------------
+# Benachrichtigungen
+# --------------------------------------------------------------------------
+def on_job_finished(job):
+    n = load_config().get("notify", {})
+    if not n.get("targets") or job.state not in ("done", "error"):
+        return
+    if (job.state == "done" and not n.get("on_success")) or (job.state == "error" and not n.get("on_error")):
+        return
+    host = engine.hostname()
+    what = {"backup": "Backup", "restore": "Wiederherstellung", "verify": "Prüfung"}.get(job.kind, job.title)
+    dur = engine.human_dur((job.finished or time.time()) - job.started)
+    if job.state == "done":
+        title = "✅ %s erfolgreich – %s" % (what, host)
+        lines = ["Dauer: %s" % dur]
+        if job.result and job.result.get("bytes"):
+            lines.append("Größe: %s" % engine.human(job.result["bytes"]))
+        warns = sum(1 for l in job.log if l["level"] == "warn")
+        if warns:
+            lines.append("%d Warnung(en) – Details im Log." % warns)
+        level = "warn" if warns else "ok"
+    else:
+        title = "❌ %s fehlgeschlagen – %s" % (what, host)
+        lines = ["Fehler: %s" % job.error, "Dauer: %s" % dur]
+        level = "error"
+    notify.send_all(n["targets"], title, "\n".join(lines), level)
+
+
+JOBS.on_finish = on_job_finished
 
 
 # --------------------------------------------------------------------------
@@ -264,6 +312,10 @@ def effective(cfg, strict=True):
 def public_config(cfg):
     out = json.loads(json.dumps(cfg))
     out["share"]["has_password"] = bool(out["share"].pop("password", ""))
+    for t in out["notify"]["targets"]:
+        for k in notify.SECRETS:
+            if k in t:
+                t["has_" + k] = bool(t.pop(k))
     return out
 
 
@@ -418,6 +470,30 @@ class Handler(BaseHTTPRequestHandler):
                     new = sanitize_config(body)
                     save_json(CONFIG_FILE, new)
                 return self._send(200, public_config(new))
+        if path == "notify/test" and method == "POST":
+            stored = {t["id"]: t for t in raw["notify"].get("targets", [])}
+            targets = []
+            for t in body.get("targets", []):
+                if not isinstance(t, dict) or t.get("type") not in notify.TYPES:
+                    continue
+                t = dict(t)
+                for k in notify.SECRETS:
+                    if not t.get(k):
+                        t[k] = stored.get(t.get("id"), {}).get(k, "")
+                targets.append(t)
+            if not targets:
+                raise ValueError("Kein Ziel konfiguriert")
+            res = notify.send_all(targets, "🔔 Unraid Backup – Testnachricht",
+                                  "Wenn du das liest, funktioniert die Benachrichtigung auf %s." % engine.hostname(), "ok")
+            return self._send(200, {"results": [{"name": n, "error": e} for n, e in res]})
+        if path == "backup/profile" and method == "GET":
+            bdir = engine.resolve_backup(effective(raw), q["name"][0])
+            fp = os.path.join(bdir, "steckbrief.html")
+            if not os.path.isfile(fp):
+                raise ValueError("Für dieses Backup gibt es keinen Steckbrief")
+            with open(fp, "rb") as f:
+                return self._send(200, f.read(), "text/html; charset=utf-8", {
+                    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
         if path == "share/test" and method == "POST":
             s = {**raw["share"], **{k: body.get(k, "") for k in ("type", "host", "share", "user", "smb_version")}}
             if body.get("password"):

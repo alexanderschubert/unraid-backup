@@ -28,6 +28,16 @@ Rescue-Modus. Alle Backups der Freigabe erscheinen unter *Wiederherstellen*.
 - Das Passwort liegt nur in `config.json` (Rechte 600) und wird nie an die GUI zurückgeliefert.
 - Alternativ geht weiterhin ein lokaler Ordner (z. B. ein per Unassigned Devices eingebundenes Laufwerk).
 
+## Weitere Funktionen
+
+- **Benachrichtigungen:** ntfy, Telegram, Discord, Webhook oder E-Mail (SMTP) – bei Erfolg und/oder Fehler,
+  mit Testknopf. Einstellbar unter *Einstellungen → Benachrichtigungen*.
+- **Einzelne Ordner wiederherstellen:** Bei jedem Backup lässt sich unter *Wiederherstellen* ein einzelner
+  Container-Ordner zurückholen. Ein vorhandener Ordner wird vorher in `<name>.pre-restore-…` umbenannt.
+- **Server-Steckbrief:** Mit jedem Backup entsteht `steckbrief.html` (druckbar): Netzwerk, Shares, Container mit
+  Ports/Pfaden, VMs, Plugins, Lizenzdatei und – wenn `/var/local/emhttp` eingebunden ist – die Platten-Zuordnung
+  mit Seriennummern. Aufrufbar über den Knopf *Steckbrief* beim Backup.
+
 ## Zwei Betriebsarten
 
 ### 1. Docker-Container auf dem laufenden Unraid (tägliche Backups, Zeitplan)

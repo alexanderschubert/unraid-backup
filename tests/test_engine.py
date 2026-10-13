@@ -92,5 +92,60 @@ job = mgr.start("backup", "t", lambda j: engine.run_backup(j, cfg3, ["appdata"],
 while job.state == "running": time.sleep(0.1)
 assert job.state == "error"
 
+# ---- Steckbrief ------------------------------------------------------------
+w(boot + "/config/network.cfg", 'IPADDR[0]="192.168.1.10"\nGATEWAY="192.168.1.1"\n')
+w(boot + "/config/shares/media.cfg", 'shareUseCache="yes"\nshareAllocator="highwater"\n')
+w(boot + "/config/plugins/evil.plg", '<PLUGIN name="evil" version="2025.01.01">')
+w(boot + "/config/plugins/dockerMan/templates-user/my-<script>.xml",
+  '<Container><Name>&lt;script&gt;alert(1)&lt;/script&gt;</Name><Repository>img</Repository>'
+  '<Config Type="Port" Target="80">8080</Config></Container>')
+w(boot + "/config/Pro.key", "KEY")
+cfg4 = dict(cfg, destination=os.path.join(root, "dest4"))
+job = mgr.start("backup", "t", lambda j: engine.run_backup(j, cfg4, ["flash", "appdata"]))
+while job.state == "running": time.sleep(0.1)
+assert job.state == "done", job.error
+b4 = engine.list_backups(cfg4)[0]
+page = open(os.path.join(engine.resolve_backup(cfg4, b4["name"]), "steckbrief.html"), encoding="utf-8").read()
+assert "192.168.1.10" in page and "media" in page and "Pro.key" in page and "2025.01.01" in page and "8080" in page
+assert "<script>" not in page and "&lt;script&gt;" in page, "XSS im Steckbrief!"
+m4 = engine.load_manifest(cfg4, b4["name"])
+assert "plex" in [i for i in m4["items"] if i["id"] == "appdata"][0]["dirs"]
+
+# ---- Einzelordner-Restore: nur plex, vorhandenes wird umbenannt -------------
+tgt = os.path.join(root, "apptarget")
+w(tgt + "/plex/old.txt", "OLD"); w(tgt + "/sonarr/keep.txt", "KEEP")
+sel = [{"id": "appdata", "target": tgt, "only": ["./plex"], "rename_existing": True}]
+job = mgr.start("restore", "r", lambda j: engine.run_restore(j, cfg4, b4["name"], sel))
+while job.state == "running": time.sleep(0.1)
+assert job.state == "done", job.error
+assert open(tgt + "/plex/db.sqlite").read() == "DATA" * 1000
+assert not os.path.exists(tgt + "/plex/old.txt")
+assert any(d.startswith("plex.pre-restore-") for d in os.listdir(tgt))
+assert open(tgt + "/sonarr/keep.txt").read() == "KEEP"      # andere Ordner unberührt
+
+# ---- Benachrichtigung: Webhook + on_finish ----------------------------------
+import http.server, threading, json as _json
+import notify
+got = []
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        got.append(_json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        self.send_response(200); self.end_headers()
+    def log_message(self, *a): pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+url = "http://127.0.0.1:%d/hook" % srv.server_port
+res = notify.send_all([{"type": "webhook", "url": url, "name": "t"},
+                       {"type": "discord", "url": url},
+                       {"type": "webhook", "url": "ftp://x"}], "Titel", "Text", "ok")
+assert res[0][1] is None and res[1][1] is None and res[2][1] is not None
+assert got[0]["title"] == "Titel" and "Titel" in got[1]["content"]
+fin = []
+mgr.on_finish = lambda j: fin.append(j.state)
+job = mgr.start("verify", "v", lambda j: engine.run_verify(j, cfg4, b4["name"]))
+while job.state == "running": time.sleep(0.1)
+time.sleep(0.3)
+assert fin == ["done"], fin
+
 shutil.rmtree(root)
 print("ALLE TESTS OK")

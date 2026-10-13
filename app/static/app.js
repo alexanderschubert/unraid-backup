@@ -175,7 +175,7 @@ function renderJob() {
       h("div", { class: "bar big" + (running ? " run" : "") }, h("i", { style: `width:${pct}%` })),
       h("span", { class: "pct" }, Math.round(pct) + " %")),
     h("div", { class: "stats" }, stats),
-    S.jobOpen ? log : null);
+    ...(S.jobOpen ? [log] : []));
   if (S.jobOpen) log.scrollTop = log.scrollHeight;
 }
 
@@ -405,13 +405,15 @@ const PAGES = {
     };
     const showDetail = guard(async (name) => {
       const m = await get("backup?name=" + encodeURIComponent(name));
-      const pick = new Map(m.items.map((i) => [i.id, { on: true, target: i.source, only: i.id === "flash" ? "config" : "all" }]));
+      const pick = new Map(m.items.map((i) => [i.id, { on: true, target: i.source, only: i.id === "flash" ? "config" : "all",
+        mode: "all", dirs: new Set(i.dirs || []) }]));
       const flashOpts = { config: ["./config", "./extra"], syslinux: ["./config", "./extra", "./syslinux"], all: [] };
       const inv = m.inventory || {};
       const group = (t, arr) => arr && arr.length ? h("div", { style: "margin-bottom:10px" }, h("b", {}, `${t} (${arr.length})`),
         h("div", { class: "chips" }, arr.map((x) => h("span", { class: "chip" }, x.name || x)))) : null;
       detail.replaceChildren(h("div", { class: "card", style: "margin-top:16px" },
         h("div", { class: "row" }, h("h2", { style: "margin:0" }, "Backup vom " + fmtDate(m.created)), h("span", { class: "spacer" }),
+          h("a", { class: "btn sm", href: "/api/backup/profile?name=" + encodeURIComponent(name), target: "_blank", rel: "noopener" }, "Steckbrief"),
           h("button", { class: "btn sm", onclick: guard(async () => { await api("POST", "verify/start", { backup: name }); S.dismissed = null; S.jobOpen = true; S.logNext = 0; S.logLines = []; pollJob(); }) }, "Integrität prüfen"),
           h("button", { class: "btn sm danger", onclick: () => modal((box, close) => box.append(
             h("h2", {}, "Backup löschen?"), h("p", {}, `${fmtDate(m.created)} wird unwiderruflich entfernt.`),
@@ -424,6 +426,18 @@ const PAGES = {
             h("td", { style: "width:36px" }, h("input", { type: "checkbox", checked: true, onchange: (e) => { p.on = e.target.checked; } })),
             h("td", {}, h("b", {}, i.label), h("div", { class: "muted" }, fmtBytes(i.bytes_stored) + " gespeichert"),
               i.include ? h("div", { class: "muted" }, "Nur enthalten: " + i.include.join(", ")) : null,
+              i.id !== "flash" && i.dirs && i.dirs.length ? (() => {
+                const box = h("div", { class: "kids hidden", style: "margin-top:8px;border:1px solid var(--line);border-radius:10px" },
+                  i.dirs.map((d) => h("label", { class: "kid" },
+                    h("input", { type: "checkbox", checked: true, onchange: (e) => { e.target.checked ? p.dirs.add(d) : p.dirs.delete(d); } }),
+                    h("span", { class: "nm" }, d))));
+                return h("div", { style: "margin-top:8px" },
+                  h("select", { onchange: (e) => { p.mode = e.target.value; box.classList.toggle("hidden", p.mode !== "some"); } },
+                    h("option", { value: "all" }, "Alles wiederherstellen"),
+                    h("option", { value: "some" }, `Nur bestimmte Ordner (${i.dirs.length} zur Auswahl)`)),
+                  box,
+                  h("div", { class: "muted", style: "margin-top:4px;font-size:12.5px" }, "Vorhandene Ordner gleichen Namens werden vorher umbenannt (.pre-restore-…)."));
+              })() : null,
               i.id === "flash" ? h("div", { style: "margin-top:8px" }, h("select", { onchange: (e) => { p.only = e.target.value; } },
                 h("option", { value: "config" }, "Nur Konfiguration (config, extra) – empfohlen für frischen Stick"),
                 h("option", { value: "syslinux" }, "Konfiguration + Boot-Optionen (syslinux)"),
@@ -438,9 +452,12 @@ const PAGES = {
           h("button", { class: "btn primary", onclick: () => {
             const sel = m.items.filter((i) => pick.get(i.id).on).map((i) => {
               const p = pick.get(i.id);
-              return { id: i.id, target: p.target, only: i.id === "flash" ? flashOpts[p.only] : [] };
+              const only = i.id === "flash" ? flashOpts[p.only]
+                : p.mode === "some" ? [...p.dirs].map((d) => "./" + d) : [];
+              return { id: i.id, target: p.target, only, partial: p.mode === "some" && i.id !== "flash" };
             });
             if (!sel.length) return toast("Nichts ausgewählt", true);
+            if (sel.some((x) => x.partial && !x.only.length)) return toast("Keine Ordner ausgewählt", true);
             confirmRestore(name, sel);
           } }, icon("restore"), "Wiederherstellen…"))));
     });
@@ -497,6 +514,48 @@ const PAGES = {
         }) }, "Verbindung testen"), result);
     };
     drawDest();
+    const NFIELDS = {
+      ntfy: [["url", "Server (leer = ntfy.sh)"], ["topic", "Topic"], ["token", "Zugriffstoken (optional)", "password"]],
+      telegram: [["token", "Bot-Token", "password"], ["chat_id", "Chat-ID"]],
+      discord: [["url", "Webhook-URL"]],
+      webhook: [["url", "URL (erhält JSON POST)"]],
+      smtp: [["host", "Server"], ["port", "Port"], ["security", "Verschlüsselung", "security"], ["user", "Benutzer"],
+        ["password", "Passwort", "password"], ["sender", "Absender"], ["to", "Empfänger"]],
+    };
+    const NTYPES = { ntfy: "ntfy", telegram: "Telegram", discord: "Discord", webhook: "Webhook (JSON)", smtp: "E-Mail (SMTP)" };
+    const nBox = h("div", {});
+    const drawNotify = () => {
+      const n = c.notify;
+      nBox.replaceChildren(
+        sw("Bei Erfolg benachrichtigen", "Nach jedem erfolgreichen Backup oder Restore.", "on_success", n),
+        sw("Bei Fehlern benachrichtigen", "Empfohlen. Sofort, wenn etwas schiefgeht.", "on_error", n),
+        ...n.targets.map((t, ix) => h("div", { class: "card", style: "background:var(--panel2);margin-bottom:12px;box-shadow:none" },
+          h("div", { class: "row", style: "margin-bottom:12px" }, h("span", { class: "pill" }, NTYPES[t.type]),
+            h("input", { type: "text", value: t.name || "", placeholder: "Name (optional)", style: "max-width:220px", oninput: (e) => { t.name = e.target.value; } }),
+            h("span", { class: "spacer" }),
+            h("button", { class: "btn sm danger", onclick: () => { n.targets.splice(ix, 1); drawNotify(); } }, "Entfernen")),
+          h("div", { class: "grid", style: "grid-template-columns:repeat(auto-fit,minmax(200px,1fr))" },
+            NFIELDS[t.type].map(([k, label, kind]) => h("div", {}, h("label", { class: "f" }, label),
+              kind === "security"
+                ? h("select", { onchange: (e) => { t[k] = e.target.value; } },
+                    [["starttls", "STARTTLS (587)"], ["ssl", "SSL/TLS (465)"], ["none", "Keine (25)"]].map(([v, l]) => h("option", { value: v, selected: (t[k] || "starttls") === v }, l)))
+                : h("input", { type: kind === "password" ? "password" : "text", value: kind === "password" ? "" : (t[k] || ""),
+                    autocomplete: "new-password", placeholder: kind === "password" && t["has_" + k] ? "•••••••• (gespeichert)" : "",
+                    oninput: (e) => { t[k] = e.target.value; } })))))),
+        h("div", { class: "row" },
+          h("select", { id: "ntype", style: "max-width:220px" }, Object.entries(NTYPES).map(([v, l]) => h("option", { value: v }, l))),
+          h("button", { class: "btn", onclick: () => {
+            const type = $("#ntype").value;
+            n.targets.push({ id: "t" + Date.now().toString(36), type, name: "" });
+            drawNotify();
+          } }, "+ Ziel hinzufügen"),
+          h("span", { class: "spacer" }),
+          n.targets.length ? h("button", { class: "btn", onclick: guard(async () => {
+            const r = await api("POST", "notify/test", { targets: n.targets });
+            r.results.forEach((x) => toast((x.name || "Ziel") + ": " + (x.error ? "Fehler – " + x.error : "gesendet ✔"), !!x.error));
+          }) }, "Testnachricht senden") : null));
+    };
+    drawNotify();
     const itemsBox = h("div", {});
     const drawItems = () => itemsBox.replaceChildren(h("table", {}, h("tbody", {}, c.items.map((it, ix) => h("tr", {},
       h("td", { style: "width:36px" }, h("input", { type: "checkbox", checked: it.enabled, title: "Standardmäßig sichern", onchange: (e) => { it.enabled = e.target.checked; } })),
@@ -535,6 +594,7 @@ const PAGES = {
           h("div", { class: "field" }, h("label", { class: "f" }, "Wochentage"),
             h("div", { class: "days" }, dayNames.map((n, d) => h("label", {}, h("input", { type: "checkbox", checked: c.schedule.days.includes(d),
               onchange: (e) => { const s = new Set(c.schedule.days); e.target.checked ? s.add(d) : s.delete(d); c.schedule.days = [...s].sort(); } }), h("span", {}, n))))))),
+      h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Benachrichtigungen"), nBox),
       h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Quellen"), itemsBox));
   },
 

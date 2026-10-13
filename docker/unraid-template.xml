@@ -18,5 +18,6 @@
   <Config Name="Backup-Ziel" Target="/backups" Default="/mnt/user/backups" Mode="rw" Description="Standard-Ziel; in der GUI änderbar" Type="Path" Display="always" Required="true">/mnt/user/backups</Config>
   <Config Name="Docker-Socket" Target="/var/run/docker.sock" Default="/var/run/docker.sock" Mode="rw" Description="Container stoppen/starten" Type="Path" Display="advanced" Required="false">/var/run/docker.sock</Config>
   <Config Name="libvirt" Target="/var/run/libvirt" Default="/var/run/libvirt" Mode="rw" Description="VM-Inventar" Type="Path" Display="advanced" Required="false">/var/run/libvirt</Config>
+  <Config Name="Unraid-Status" Target="/var/local/emhttp" Default="/var/local/emhttp" Mode="ro" Description="Optional: Platten-Zuordnung für den Server-Steckbrief" Type="Path" Display="advanced" Required="false">/var/local/emhttp</Config>
   <Config Name="Passwort" Target="UB_PASSWORD" Default="" Mode="" Description="Optionales Passwort für die GUI" Type="Variable" Display="advanced" Required="false"/>
 </Container>

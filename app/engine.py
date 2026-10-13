@@ -68,6 +68,7 @@ def default_config():
         "retention": 7,
         "stop_containers": True,
         "stop_vms": False,
+        "notify": {"on_success": True, "on_error": True, "targets": []},
         "items": default_items(),
         "schedule": {"enabled": False, "time": "03:00", "days": [0, 1, 2, 3, 4, 5, 6]},
     }
@@ -137,6 +138,15 @@ def disk_usage(path):
         return {"total": u.total, "free": u.free}
     except OSError:
         return {"total": 0, "free": 0}
+
+
+def human_dur(sec):
+    sec = int(max(sec, 0))
+    if sec < 60:
+        return "%d Sek." % sec
+    if sec < 3600:
+        return "%d Min. %d Sek." % (sec // 60, sec % 60)
+    return "%d Std. %d Min." % (sec // 3600, sec % 3600 // 60)
 
 
 def human(n):
@@ -226,6 +236,7 @@ class Job:
 class JobManager:
     def __init__(self):
         self.current = None
+        self.on_finish = None          # Callback(job), wird nach Abschluss in eigenem Thread aufgerufen
         self._lock = threading.Lock()
 
     def busy(self):
@@ -257,6 +268,11 @@ class JobManager:
                     try:
                         p.kill()
                     except OSError:
+                        pass
+                if self.on_finish:
+                    try:
+                        self.on_finish(job)
+                    except Exception:  # noqa
                         pass
 
         threading.Thread(target=runner, daemon=True).start()
@@ -718,7 +734,8 @@ def run_backup(job, cfg, item_ids, selection=None):
             job.report(min(done_base, grand), grand)
             job.say("  fertig: %s (%.0fs)" % (human(res["bytes_stored"]), time.time() - t0))
             entry = {"id": it["id"], "label": it["label"], "source": src, "file": it["id"] + ext,
-                     "exclude": it.get("exclude", []), **res}
+                     "exclude": it.get("exclude", []), **res,
+                     "dirs": members if members is not None else list_children(src)}
             if members is not None:
                 entry["include"] = members
             manifest_items.append(entry)
@@ -741,6 +758,11 @@ def run_backup(job, cfg, item_ids, selection=None):
                     "unraid_version": unraid_version(), "items": manifest_items, "inventory": inv}
         with open(os.path.join(part, "manifest.json"), "w") as f:
             json.dump(manifest, f, indent=2)
+        try:
+            import steckbrief
+            steckbrief.generate(manifest, os.path.join(part, "steckbrief.html"))
+        except Exception as e:  # noqa  – Steckbrief ist nice-to-have
+            job.say("Steckbrief konnte nicht erstellt werden: %s" % e, "warn")
         with open(os.path.join(part, "RESTORE.txt"), "w") as f:
             f.write(RESTORE_TXT.format(created=created, host=host, version=manifest["unraid_version"] or "?"))
         os.rename(part, final)
@@ -791,6 +813,14 @@ def run_restore(job, cfg, name, selections):
         job.say("Stelle %s nach %s wieder her%s" % (it["id"], target, " (nur %s)" % ", ".join(only) if only else ""))
         os.makedirs(target, exist_ok=True)
         flash = it["id"] == "flash"
+        if only and not flash and sel.get("rename_existing", True):
+            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            for m in only:
+                cur = os.path.join(target, m[2:] if m.startswith("./") else m)
+                if os.path.isdir(cur) and not os.path.islink(cur):
+                    keep = "%s.pre-restore-%s" % (cur, stamp)
+                    os.rename(cur, keep)
+                    job.say("Vorhandenes %s gesichert als %s" % (os.path.basename(cur), os.path.basename(keep)))
         if flash:
             cfgdir = os.path.join(target, "config")
             if os.path.isdir(cfgdir) and os.listdir(cfgdir):

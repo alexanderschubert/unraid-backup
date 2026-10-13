@@ -17,3 +17,4 @@ services:
       - /mnt/user/backups:/backups                   # Standard-Backup-Ziel (anpassbar in der GUI)
       - /var/run/docker.sock:/var/run/docker.sock    # Container stoppen/starten, Inventar
       - /var/run/libvirt:/var/run/libvirt            # VM-Inventar & XML-Export
+      - /var/local/emhttp:/var/local/emhttp:ro       # optional: Platten-Zuordnung im Server-Steckbrief
