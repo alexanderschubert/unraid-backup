@@ -399,7 +399,8 @@ const PAGES = {
       list.replaceChildren(h("h2", {}, "Vorhandene Backups"),
         backups.length ? h("table", {}, h("tbody", {}, backups.map((b) =>
           h("tr", { class: "click" + (S.sel === b.name ? " sel" : ""), onclick: () => { S.sel = b.name; draw(); showDetail(b.name); } },
-            h("td", {}, h("b", {}, fmtDate(b.created)), h("div", { class: "muted" }, `${b.host} · Unraid ${b.unraid_version || "?"}`)),
+            h("td", {}, h("b", {}, fmtDate(b.created)), b.encrypted ? h("span", { class: "pill ok", style: "margin-left:8px" }, "🔒 verschlüsselt") : null,
+              h("div", { class: "muted" }, `${b.host} · Unraid ${b.unraid_version || "?"}`)),
             h("td", { style: "text-align:right" }, fmtBytes(b.size), h("div", { class: "muted" }, b.items.map((i) => i.id).join(", "))))))) :
           h("div", { class: "empty" }, "Im Ziel wurden keine Backups gefunden.", h("br"), "Wähle unter „Einstellungen“ die Netzwerk-Freigabe, auf der deine Backups liegen."));
     };
@@ -458,7 +459,7 @@ const PAGES = {
             });
             if (!sel.length) return toast("Nichts ausgewählt", true);
             if (sel.some((x) => x.partial && !x.only.length)) return toast("Keine Ordner ausgewählt", true);
-            confirmRestore(name, sel);
+            confirmRestore(name, sel, m.items.some((i) => i.encrypted && sel.some((x) => x.id === i.id)));
           } }, icon("restore"), "Wiederherstellen…"))));
     });
     draw();
@@ -556,6 +557,63 @@ const PAGES = {
           }) }, "Testnachricht senden") : null));
     };
     drawNotify();
+    const encBox = h("div", {});
+    const saveEnc = guard(async () => {
+      S.config = await api("PUT", "config", { encryption: c.encryption });
+      toast("Gespeichert"); S.status = await get("status"); drawEnc();
+    });
+    const setupKey = () => modal((box, close) => {
+      let pair = null, saved = false, manual = "";
+      const body = h("div", {});
+      const go = h("button", { class: "btn primary", disabled: true, onclick: guard(async () => {
+        c.encryption = { enabled: true, recipient: pair ? pair.public : manual.trim() };
+        await saveEnc(); close();
+      }) }, "Verschlüsselung aktivieren");
+      const draw = () => {
+        go.disabled = !(pair ? saved : /^age1[a-z0-9]{58}$/.test(manual.trim()));
+        if (!pair) {
+          body.replaceChildren(
+            h("p", {}, "Es wird ein Schlüsselpaar erzeugt. Der ", h("b", {}, "öffentliche"), " Schlüssel bleibt auf dem Server und verschlüsselt neue Backups. Den ",
+              h("b", {}, "privaten"), " Schlüssel bekommst du einmalig angezeigt – nur damit lässt sich ein Backup wieder öffnen."),
+            h("div", { class: "row" }, h("button", { class: "btn primary", onclick: guard(async () => { pair = await api("POST", "crypto/generate"); draw(); }) }, "Schlüsselpaar erzeugen")),
+            h("details", { style: "margin-top:16px" }, h("summary", { class: "muted", style: "cursor:pointer" }, "Oder eigenen öffentlichen Schlüssel eintragen"),
+              h("div", { class: "field", style: "margin-top:10px" }, h("label", { class: "f" }, "Öffentlicher age-Schlüssel (age1…)"),
+                h("input", { type: "text", class: "mono", oninput: (e) => { manual = e.target.value; draw(); } }))));
+          return;
+        }
+        body.replaceChildren(
+          h("div", { class: "notice warn" }, h("b", {}, "Jetzt sichern! "), "Ohne diesen privaten Schlüssel sind die Backups unwiderruflich unlesbar. Er wird nicht auf dem Server gespeichert und kann nicht erneut angezeigt werden."),
+          h("textarea", { readonly: true, rows: 3, onclick: (e) => e.target.select() }, pair.private),
+          h("div", { class: "row", style: "margin:10px 0 14px" },
+            h("button", { class: "btn", onclick: () => {
+              const a = h("a", { href: URL.createObjectURL(new Blob([pair.file], { type: "text/plain" })), download: "unraid-backup-schluessel.txt" });
+              document.body.append(a); a.click(); a.remove();
+            } }, "Als Datei speichern"),
+            h("button", { class: "btn", onclick: async () => { try { await navigator.clipboard.writeText(pair.private); toast("Kopiert"); } catch (e) { toast("Kopieren nicht möglich – bitte manuell markieren", true); } } }, "Kopieren")),
+          h("label", { class: "switch" }, h("input", { type: "checkbox", onchange: (e) => { saved = e.target.checked; draw(); } }),
+            h("div", {}, "Ich habe den Schlüssel sicher gespeichert", h("small", {}, "z. B. im Passwortmanager, als Ausdruck oder auf einem separaten Stick – nicht nur auf diesem Server."))));
+      };
+      draw();
+      box.append(h("h2", {}, "Verschlüsselung einrichten"), body,
+        h("div", { class: "row", style: "margin-top:18px" }, h("span", { class: "spacer" }), h("button", { class: "btn", onclick: close }, "Abbrechen"), go));
+    });
+    const drawEnc = () => {
+      const e = c.encryption;
+      encBox.replaceChildren(
+        S.status && !S.status.tools.age ? h("div", { class: "notice warn" }, "age ist nicht installiert – Verschlüsselung ist in dieser Umgebung nicht möglich.") : null,
+        e.enabled
+          ? h("div", {}, h("p", {}, h("span", { class: "pill ok" }, "🔒 aktiv"), "  Neue Backups werden mit age verschlüsselt (Archive enden auf ", h("code", {}, ".age"), ")."),
+              h("label", { class: "f" }, "Öffentlicher Schlüssel"), h("code", { style: "display:block;word-break:break-all;margin-bottom:14px" }, e.recipient),
+              h("div", { class: "row" },
+                h("button", { class: "btn", onclick: setupKey }, "Neuen Schlüssel erzeugen"),
+                h("button", { class: "btn danger", onclick: () => { c.encryption = { enabled: false, recipient: e.recipient }; saveEnc(); } }, "Deaktivieren")),
+              h("p", { class: "muted", style: "margin-top:12px" }, "Bereits erstellte Backups bleiben verschlüsselt und brauchen weiterhin ihren privaten Schlüssel."))
+          : h("div", {}, h("p", {}, "Schützt Appdata, Lizenzschlüssel und Konfiguration, falls das Backup-Medium oder die Freigabe in falsche Hände gerät."),
+              h("button", { class: "btn primary", onclick: setupKey }, "Verschlüsselung einrichten")),
+        h("p", { class: "muted", style: "margin-top:12px;font-size:13px" },
+          "Hinweis: Dateinamen, Inventar (Containernamen, Plugins) und der Server-Steckbrief bleiben lesbar; der Inhalt der Archive ist verschlüsselt."));
+    };
+    drawEnc();
     const itemsBox = h("div", {});
     const drawItems = () => itemsBox.replaceChildren(h("table", {}, h("tbody", {}, c.items.map((it, ix) => h("tr", {},
       h("td", { style: "width:36px" }, h("input", { type: "checkbox", checked: it.enabled, title: "Standardmäßig sichern", onchange: (e) => { it.enabled = e.target.checked; } })),
@@ -594,6 +652,7 @@ const PAGES = {
           h("div", { class: "field" }, h("label", { class: "f" }, "Wochentage"),
             h("div", { class: "days" }, dayNames.map((n, d) => h("label", {}, h("input", { type: "checkbox", checked: c.schedule.days.includes(d),
               onchange: (e) => { const s = new Set(c.schedule.days); e.target.checked ? s.add(d) : s.delete(d); c.schedule.days = [...s].sort(); } }), h("span", {}, n))))))),
+      h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Verschlüsselung"), encBox),
       h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Benachrichtigungen"), nBox),
       h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Quellen"), itemsBox));
   },
@@ -661,19 +720,27 @@ const PAGES = {
 };
 
 /* ---------------------------------------------------------------- restore confirm */
-function confirmRestore(name, sel) {
+function confirmRestore(name, sel, encrypted) {
   modal((box, close) => {
-    let typed = "";
+    let typed = "", key = "";
     const go = h("button", { class: "btn danger solid", disabled: true, onclick: guard(async () => {
-      await api("POST", "restore/start", { backup: name, items: sel, confirm: true });
+      await api("POST", "restore/start", { backup: name, items: sel, confirm: true, key: encrypted ? key : undefined });
+      key = "";
       close(); S.dismissed = null; S.jobOpen = true; S.logNext = 0; S.logLines = []; pollJob();
     }) }, "Jetzt wiederherstellen");
+    const upd = () => { go.disabled = typed.trim() !== "WIEDERHERSTELLEN" || (encrypted && !key.includes("AGE-SECRET-KEY-")); };
+    const keyArea = h("textarea", { rows: 3, placeholder: "AGE-SECRET-KEY-1…", class: "mono", oninput: (e) => { key = e.target.value; upd(); } });
     box.append(h("h2", {}, "Wiederherstellung bestätigen"),
       h("div", { class: "notice warn" }, "Vorhandene Dateien im Ziel werden überschrieben. Bei Container-Daten sollten die betroffenen Container vorher gestoppt sein."),
       h("table", {}, h("tbody", {}, sel.map((s) => h("tr", {}, h("td", {}, h("b", {}, s.id)), h("td", {}, h("code", {}, s.target)),
         h("td", {}, s.only.length ? "nur " + s.only.join(", ") : "alles"))))),
+      encrypted ? h("div", { class: "field", style: "margin-top:16px" }, h("label", { class: "f" }, "🔒 Privater Schlüssel (dieses Backup ist verschlüsselt)"), keyArea,
+        h("div", { class: "row", style: "margin-top:8px" }, h("input", { type: "file", accept: ".txt,text/plain", onchange: async (e) => {
+          const f = e.target.files[0]; if (!f) return;
+          key = await f.text(); keyArea.value = key; upd();
+        } }), h("span", { class: "muted" }, "oder Schlüsseldatei laden"))) : null,
       h("div", { class: "field", style: "margin-top:16px" }, h("label", { class: "f" }, "Tippe WIEDERHERSTELLEN zur Bestätigung"),
-        h("input", { type: "text", oninput: (e) => { typed = e.target.value; go.disabled = typed.trim() !== "WIEDERHERSTELLEN"; } })),
+        h("input", { type: "text", oninput: (e) => { typed = e.target.value; upd(); } })),
       h("div", { class: "row" }, h("span", { class: "spacer" }), h("button", { class: "btn", onclick: close }, "Abbrechen"), go));
   });
 }

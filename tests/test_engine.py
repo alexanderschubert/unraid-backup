@@ -22,6 +22,8 @@ w(system + "/libvirt/libvirt.img", "IMG")
 
 cfg = engine.default_config()
 cfg["compression"] = "gzip"
+cfg["stop_containers"] = False      # Tests dürfen niemals echte Container anhalten
+cfg["stop_vms"] = False
 mgr = engine.JobManager()
 ids = ["flash", "appdata", "libvirt"]
 job = mgr.start("backup", "t", lambda j: engine.run_backup(j, cfg, ids))
@@ -106,8 +108,12 @@ while job.state == "running": time.sleep(0.1)
 assert job.state == "done", job.error
 b4 = engine.list_backups(cfg4)[0]
 page = open(os.path.join(engine.resolve_backup(cfg4, b4["name"]), "steckbrief.html"), encoding="utf-8").read()
-assert "192.168.1.10" in page and "media" in page and "Pro.key" in page and "2025.01.01" in page and "8080" in page
-assert "<script>" not in page and "&lt;script&gt;" in page, "XSS im Steckbrief!"
+assert "192.168.1.10" in page and "media" in page and "Pro.key" in page and "2025.01.01" in page
+if not shutil.which("docker"):      # mit laufendem Docker kommen die Container von docker inspect, nicht aus den Templates
+    assert "8080" in page
+assert "<script>" not in page, "XSS im Steckbrief!"
+if not shutil.which("docker"):
+    assert "&lt;script&gt;" in page
 m4 = engine.load_manifest(cfg4, b4["name"])
 assert "plex" in [i for i in m4["items"] if i["id"] == "appdata"][0]["dirs"]
 
@@ -146,6 +152,63 @@ job = mgr.start("verify", "v", lambda j: engine.run_verify(j, cfg4, b4["name"]))
 while job.state == "running": time.sleep(0.1)
 time.sleep(0.3)
 assert fin == ["done"], fin
+
+# ---- Verschlüsselung (age) -------------------------------------------------
+if shutil.which("age") and shutil.which("age-keygen"):
+    kg = subprocess.run(["age-keygen"], capture_output=True, text=True)
+    pub = [l.split(": ")[1] for l in (kg.stdout + kg.stderr).splitlines() if "ublic key" in l][0]
+    priv = [l for l in kg.stdout.splitlines() if l.startswith("AGE-SECRET-KEY-")][0]
+    kg2 = subprocess.run(["age-keygen"], capture_output=True, text=True)
+    wrong = [l for l in kg2.stdout.splitlines() if l.startswith("AGE-SECRET-KEY-")][0]
+    cfg5 = dict(cfg, destination=os.path.join(root, "dest5"), compression="zstd" if shutil.which("zstd") else "gzip",
+                encryption={"enabled": True, "recipient": pub})
+    job = mgr.start("backup", "t", lambda j: engine.run_backup(j, cfg5, ["flash", "appdata"]))
+    while job.state == "running": time.sleep(0.1)
+    assert job.state == "done", job.error
+    b5 = engine.list_backups(cfg5)[0]
+    assert b5["encrypted"] is True
+    bdir5 = engine.resolve_backup(cfg5, b5["name"])
+    m5 = engine.load_manifest(cfg5, b5["name"])
+    assert all(i["file"].endswith(".age") and i["encrypted"] for i in m5["items"])
+    assert m5["encryption"]["recipient"] == pub
+    blob = open(os.path.join(bdir5, [i["file"] for i in m5["items"] if i["id"] == "appdata"][0]), "rb").read()
+    assert b"DATAD" not in blob and b"plex" not in blob, "Klartext im verschlüsselten Archiv!"
+    # Großes, kaum komprimierbares Archiv: die Schnellprüfung des Schlüssels muss auch hier greifen
+    with open(os.path.join(appdata, "plex", "big.bin"), "wb") as bf:
+        bf.write(os.urandom(3 * 1024 * 1024))
+    job = mgr.start("backup", "t", lambda j: engine.run_backup(j, cfg5, ["appdata"], {"appdata": ["plex"]}))
+    while job.state == "running": time.sleep(0.1)
+    assert job.state == "done", job.error
+    bigb = engine.list_backups(cfg5)[0]
+    bigf = os.path.join(engine.resolve_backup(cfg5, bigb["name"]), engine.load_manifest(cfg5, bigb["name"])["items"][0]["file"])
+    kf = os.path.join(root, "k.txt"); open(kf, "w").write(priv + "\n"); wf = os.path.join(root, "w.txt"); open(wf, "w").write(wrong + "\n")
+    assert engine.check_key(kf, bigf) is True and engine.check_key(wf, bigf) is False
+    os.unlink(os.path.join(appdata, "plex", "big.bin"))
+    # Verify (nur Prüfsumme) braucht keinen Schlüssel
+    job = mgr.start("verify", "v", lambda j: engine.run_verify(j, cfg5, b5["name"]))
+    while job.state == "running": time.sleep(0.1)
+    assert job.state == "done", job.error
+    # Restore ohne Schlüssel / mit falschem Schlüssel scheitert, mit richtigem klappt es
+    t5 = os.path.join(root, "enc-restore")
+    sel5 = [{"id": "appdata", "target": t5, "only": []}]
+    for key, label in ((None, "ohne"), (wrong, "falsch")):
+        job = mgr.start("restore", "r", lambda j, k=key: engine.run_restore(j, cfg5, b5["name"], sel5, k))
+        while job.state == "running": time.sleep(0.1)
+        assert job.state == "error", label
+    job = mgr.start("restore", "r", lambda j: engine.run_restore(j, cfg5, b5["name"], sel5, priv))
+    while job.state == "running": time.sleep(0.1)
+    assert job.state == "done", job.error
+    assert open(t5 + "/plex/db.sqlite").read() == "DATA" * 1000
+    assert not [f for f in os.listdir("/dev/shm" if os.path.isdir("/dev/shm") else "/tmp") if f.startswith("ubkey-")], "Schlüsseldatei nicht gelöscht"
+    # Manipulation am Archiv wird erkannt
+    p5 = os.path.join(bdir5, "appdata" + [i for i in m5["items"] if i["id"] == "appdata"][0]["file"][len("appdata"):])
+    data = bytearray(open(p5, "rb").read()); data[len(data) // 2] ^= 0xFF; open(p5, "wb").write(data)
+    job = mgr.start("restore", "r", lambda j: engine.run_restore(j, cfg5, b5["name"], sel5, priv))
+    while job.state == "running": time.sleep(0.1)
+    assert job.state == "error"
+    print("Verschlüsselung OK")
+else:
+    print("(age nicht installiert – Verschlüsselungstests übersprungen)")
 
 shutil.rmtree(root)
 print("ALLE TESTS OK")

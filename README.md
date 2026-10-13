@@ -38,6 +38,20 @@ Rescue-Modus. Alle Backups der Freigabe erscheinen unter *Wiederherstellen*.
   Ports/Pfaden, VMs, Plugins, Lizenzdatei und – wenn `/var/local/emhttp` eingebunden ist – die Platten-Zuordnung
   mit Seriennummern. Aufrufbar über den Knopf *Steckbrief* beim Backup.
 
+## Verschlüsselung
+
+Optional werden alle Archive mit [age](https://age-encryption.org) verschlüsselt (X25519 + ChaCha20-Poly1305,
+authentifiziert – Manipulationen werden erkannt). Einrichtung unter *Einstellungen → Verschlüsselung*:
+
+- Das Schlüsselpaar wird einmalig erzeugt. **Nur der öffentliche Schlüssel liegt auf dem Server** – wer den
+  Server oder das Backup-Medium stiehlt, kann die Backups nicht lesen. Der **private Schlüssel** wird dir einmal
+  angezeigt und muss sicher aufbewahrt werden (Passwortmanager, Ausdruck, separater Stick).
+- Beim Wiederherstellen gibst du den privaten Schlüssel ein (Text oder Datei). Er wird nur kurz im RAM-Dateisystem
+  gehalten und danach gelöscht.
+- **Verlust des privaten Schlüssels = Datenverlust.** Es gibt keine Hintertür.
+- Ohne dieses Programm: `age -d -i schluessel.txt appdata.tar.zst.age | tar --zstd -xpf - -C /ziel`
+- Dateinamen, Inventar und Steckbrief bleiben lesbar; nur der Inhalt der Archive ist verschlüsselt.
+
 ## Zwei Betriebsarten
 
 ### 1. Docker-Container auf dem laufenden Unraid (tägliche Backups, Zeitplan)

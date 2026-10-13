@@ -69,6 +69,8 @@ def default_config():
         "stop_containers": True,
         "stop_vms": False,
         "notify": {"on_success": True, "on_error": True, "targets": []},
+        # Verschlüsselung mit age: nur der öffentliche Schlüssel liegt auf dem Server
+        "encryption": {"enabled": False, "recipient": ""},
         "items": default_items(),
         "schedule": {"enabled": False, "time": "03:00", "days": [0, 1, 2, 3, 4, 5, 6]},
     }
@@ -100,7 +102,12 @@ def compressor(kind):
     return None, ".tar"
 
 
+AGE_RE = re.compile(r"^age1[a-z0-9]{58}$")
+
+
 def decompressor(filename):
+    if filename.endswith(".age"):
+        filename = filename[:-4]
     if filename.endswith(".zst"):
         return ["zstd", "-dc"]
     if filename.endswith(".gz"):
@@ -255,6 +262,9 @@ class JobManager:
                 if job.state == "running":
                     job.state = "done"
                     job.progress = 100
+                    job.eta = 0
+                    if job.bytes_total:
+                        job.bytes_done = job.bytes_total
             except Cancelled:
                 job.state = "cancelled"
                 job.say("Abgebrochen.", "warn")
@@ -454,7 +464,7 @@ def _errors(errf, job, limit=15):
     return lines
 
 
-def create_archive(job, src, out, excludes, sparse, comp_cmd, total_bytes, on_progress, members=None):
+def create_archive(job, src, out, excludes, sparse, comp_cmd, total_bytes, on_progress, members=None, recipient=None):
     tar_cmd = ["tar", "-C", src, "--numeric-owner", "-cf", "-"]
     if TAR_GNU:
         tar_cmd.insert(1, "--warning=no-file-changed")
@@ -464,28 +474,38 @@ def create_archive(job, src, out, excludes, sparse, comp_cmd, total_bytes, on_pr
     errf = tempfile.TemporaryFile()
     tar = job.track(subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=errf))
     raw = [0]
-    comp = None
-    feeder = None
+
+    # Stufen nach tar: [Kompression] -> [age]. Python füttert die erste Stufe (zählt dabei die Rohbytes).
+    stages = []
     if comp_cmd:
-        comp = job.track(subprocess.Popen(comp_cmd, stdin=subprocess.PIPE,
-                                          stdout=subprocess.PIPE, stderr=errf))
+        stages.append(job.track(subprocess.Popen(comp_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errf)))
+    if recipient:
+        prev_out = stages[-1].stdout if stages else None
+        enc = job.track(subprocess.Popen(["age", "-r", recipient], stdin=prev_out if prev_out else subprocess.PIPE,
+                                         stdout=subprocess.PIPE, stderr=errf))
+        if prev_out:
+            prev_out.close()
+        stages.append(enc)
+    feeder = None
+    if stages:
+        first = stages[0]
 
         def feed():
             try:
                 for chunk in iter(lambda: tar.stdout.read(CHUNK), b""):
                     raw[0] += len(chunk)
-                    comp.stdin.write(chunk)
+                    first.stdin.write(chunk)
             except (BrokenPipeError, OSError, ValueError):
                 pass
             finally:
                 try:
-                    comp.stdin.close()
+                    first.stdin.close()
                 except OSError:
                     pass
 
         feeder = threading.Thread(target=feed, daemon=True)
         feeder.start()
-        reader = comp.stdout
+        reader = stages[-1].stdout
     else:
         reader = tar.stdout
 
@@ -499,7 +519,7 @@ def create_archive(job, src, out, excludes, sparse, comp_cmd, total_bytes, on_pr
                 f.write(chunk)
                 h.update(chunk)
                 size += len(chunk)
-                if not comp_cmd:
+                if not stages:
                     raw[0] = size
                 if time.time() - last > 0.5:
                     last = time.time()
@@ -508,18 +528,21 @@ def create_archive(job, src, out, excludes, sparse, comp_cmd, total_bytes, on_pr
         if feeder:
             feeder.join(timeout=5)
     tar.wait()
-    if comp:
-        comp.wait()
+    for st in stages:
+        st.wait()
     lines = _errors(errf, job)
-    if tar.returncode not in (0, 1) or (comp and comp.returncode != 0):
+    bad = [st.returncode for st in stages if st.returncode != 0]
+    if tar.returncode not in (0, 1) or bad:
         raise RuntimeError("Archivierung fehlgeschlagen (tar=%s%s): %s" % (
-            tar.returncode, ", comp=%s" % comp.returncode if comp else "",
-            lines[0] if lines else "unbekannter Fehler"))
+            tar.returncode, ", stufen=%s" % bad if bad else "", lines[0] if lines else "unbekannter Fehler"))
     return {"bytes_stored": size, "bytes_raw": raw[0], "sha256": h.hexdigest()}
 
 
-def extract_archive(job, archive, target, members, flash_mode, on_progress, expected_sha=None):
+def extract_archive(job, archive, target, members, flash_mode, on_progress, expected_sha=None, keyfile=None):
     dec_cmd = decompressor(archive)
+    encrypted = archive.endswith(".age")
+    if encrypted and not keyfile:
+        raise RuntimeError("Das Archiv ist verschlüsselt – Schlüssel fehlt.")
     tar_cmd = ["tar", "-xf", "-", "-C", target]
     if flash_mode:      # FAT32-Stick: keine Besitzer/Rechte
         tar_cmd += ["--no-same-owner", "--no-same-permissions"]
@@ -528,15 +551,28 @@ def extract_archive(job, archive, target, members, flash_mode, on_progress, expe
     if members:
         tar_cmd += ["--"] + members
     errf = tempfile.TemporaryFile()
-    dec = None
+    # Kette: Datei -> [age -d] -> [Dekompression] -> tar
+    procs = []
+    if encrypted:
+        procs.append(["age", "-d", "-i", keyfile])
     if dec_cmd:
-        dec = job.track(subprocess.Popen(dec_cmd, stdin=subprocess.PIPE,
-                                         stdout=subprocess.PIPE, stderr=errf))
-        tar = job.track(subprocess.Popen(tar_cmd, stdin=dec.stdout, stderr=errf))
-        dec.stdout.close()
-        sink = dec.stdin
+        procs.append(dec_cmd)
+    started = []
+    prev_out = None
+    sink = None
+    for cmd in procs:
+        pr = job.track(subprocess.Popen(cmd, stdin=prev_out if prev_out else subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=errf))
+        if prev_out:
+            prev_out.close()
+        if sink is None:
+            sink = pr.stdin
+        prev_out = pr.stdout
+        started.append(pr)
+    tar = job.track(subprocess.Popen(tar_cmd, stdin=prev_out if prev_out else subprocess.PIPE, stderr=errf))
+    if prev_out:
+        prev_out.close()
     else:
-        tar = job.track(subprocess.Popen(tar_cmd, stdin=subprocess.PIPE, stderr=errf))
         sink = tar.stdin
     total = os.path.getsize(archive)
     done = 0
@@ -560,14 +596,27 @@ def extract_archive(job, archive, target, members, flash_mode, on_progress, expe
         except OSError:
             pass
     tar.wait()
-    if dec:
-        dec.wait()
+    for pr in started:
+        pr.wait()
     lines = _errors(errf, job)
-    if tar.returncode not in (0, 1) or (dec and dec.returncode != 0):
-        raise RuntimeError("Entpacken fehlgeschlagen: %s" % (lines[0] if lines else "unbekannter Fehler"))
+    if tar.returncode not in (0, 1) or any(pr.returncode != 0 for pr in started):
+        hint = " (falscher Schlüssel?)" if encrypted else ""
+        raise RuntimeError("Entpacken fehlgeschlagen%s: %s" % (hint, lines[0] if lines else "unbekannter Fehler"))
     if expected_sha and h.hexdigest() != expected_sha:
         raise RuntimeError("Prüfsumme stimmt nicht – das Archiv ist beschädigt!")
     return True
+
+
+def check_key(keyfile, archive):
+    """Prüft schnell, ob der Schlüssel das Archiv entschlüsseln kann (liest nur den Anfang)."""
+    try:
+        with open(archive, "rb") as f:
+            head = f.read(1 << 18)      # Header + mehrere 64-KiB-Blöcke, damit age mindestens einen Block entschlüsseln kann
+        r = subprocess.run(["age", "-d", "-i", keyfile], input=head, capture_output=True, timeout=30)
+        # Bei abgeschnittenem Input meldet age ggf. einen Fehler nach dem ersten Block; ohne Ausgabe = falscher Schlüssel.
+        return len(r.stdout) > 0 or r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 # --------------------------------------------------------------------------
@@ -599,6 +648,7 @@ def list_backups(cfg):
                 "name": "%s/%s" % (host, ts), "host": host, "ts": ts,
                 "created": m.get("created"), "unraid_version": m.get("unraid_version"),
                 "items": [{"id": i["id"], "bytes_stored": i.get("bytes_stored", 0)} for i in m.get("items", [])],
+                "encrypted": any(i.get("encrypted") for i in m.get("items", [])),
                 "size": sum(i.get("bytes_stored", 0) for i in m.get("items", [])),
             })
     out.sort(key=lambda b: b["ts"], reverse=True)
@@ -649,6 +699,9 @@ Ohne dieses Programm geht es auch (alle Archive sind normale tar-Dateien):
   Appdata:        tar --zstd -xpf appdata.tar.zst -C /mnt/user/appdata
   (.tar.gz: -z statt --zstd)
 
+Verschlüsselte Archive (Endung .age) zuerst mit age entschlüsseln:
+  age -d -i schluessel.txt appdata.tar.zst.age | tar --zstd -xpf - -C /mnt/user/appdata
+
 Danach: Array starten, Docker/VM-Dienst aktivieren, Container über
 Apps -> "Previous Apps" neu installieren.
 """
@@ -661,11 +714,24 @@ def run_backup(job, cfg, item_ids, selection=None):
         raise RuntimeError("Keine Quellen ausgewählt.")
     dest = cfg["destination"]
     host = hostname()
-    ts = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
-    final = os.path.join(backup_root(cfg), host, ts)
-    part = final + ".partial"
+    while True:
+        ts = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        final = os.path.join(backup_root(cfg), host, ts)
+        part = final + ".partial"
+        if not os.path.exists(final) and not os.path.exists(part):
+            break
+        time.sleep(1)       # gleicher Sekundenstempel -> auf die nächste Sekunde warten
     os.makedirs(part, exist_ok=True)
     comp_cmd, ext = compressor(cfg.get("compression", "zstd"))
+    enc_cfg = cfg.get("encryption") or {}
+    recipient = enc_cfg.get("recipient") if enc_cfg.get("enabled") else None
+    if recipient:
+        if not which("age"):
+            raise RuntimeError("Verschlüsselung ist aktiv, aber 'age' ist nicht installiert.")
+        if not AGE_RE.match(recipient):
+            raise RuntimeError("Der öffentliche Schlüssel in den Einstellungen ist ungültig.")
+        ext += ".age"
+        job.say("Verschlüsselung: age (öffentlicher Schlüssel …%s)" % recipient[-8:])
     job.say("Ziel: %s" % final)
     job.say("Kompression: %s" % (comp_cmd[0] if comp_cmd else "keine"))
 
@@ -729,12 +795,12 @@ def run_backup(job, cfg, item_ids, selection=None):
             out = os.path.join(part, it["id"] + ext)
             t0 = time.time()
             res = create_archive(job, src, out, it.get("exclude", []), it.get("sparse", False),
-                                 comp_cmd, total, prog, members)
+                                 comp_cmd, total, prog, members, recipient)
             done_base += max(total, res["bytes_raw"] if not total else 0)
             job.report(min(done_base, grand), grand)
             job.say("  fertig: %s (%.0fs)" % (human(res["bytes_stored"]), time.time() - t0))
             entry = {"id": it["id"], "label": it["label"], "source": src, "file": it["id"] + ext,
-                     "exclude": it.get("exclude", []), **res,
+                     "exclude": it.get("exclude", []), **res, "encrypted": bool(recipient),
                      "dirs": members if members is not None else list_children(src)}
             if members is not None:
                 entry["include"] = members
@@ -756,6 +822,8 @@ def run_backup(job, cfg, item_ids, selection=None):
         created = datetime.datetime.now().isoformat(timespec="seconds")
         manifest = {"format": 1, "created": created, "host": host,
                     "unraid_version": unraid_version(), "items": manifest_items, "inventory": inv}
+        if recipient:
+            manifest["encryption"] = {"scheme": "age", "recipient": recipient}
         with open(os.path.join(part, "manifest.json"), "w") as f:
             json.dump(manifest, f, indent=2)
         try:
@@ -785,13 +853,41 @@ def run_backup(job, cfg, item_ids, selection=None):
 # --------------------------------------------------------------------------
 # Restore / Verify
 # --------------------------------------------------------------------------
-def run_restore(job, cfg, name, selections):
+def run_restore(job, cfg, name, selections, key_text=None):
     bdir = resolve_backup(cfg, name)
     manifest = load_manifest(cfg, name)
     by_id = {i["id"]: i for i in manifest["items"]}
     n = len(selections)
     if not n:
         raise RuntimeError("Nichts ausgewählt.")
+    keyfile = None
+    need_key = any(by_id.get(x["id"], {}).get("encrypted") for x in selections)
+    if need_key:
+        if not key_text or "AGE-SECRET-KEY-" not in key_text:
+            raise RuntimeError("Dieses Backup ist verschlüsselt – bitte den privaten Schlüssel angeben.")
+        base_dir = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
+        fd, keyfile = tempfile.mkstemp(prefix="ubkey-", dir=base_dir)
+        with os.fdopen(fd, "w") as kf:
+            kf.write(key_text.strip() + "\n")
+        os.chmod(keyfile, 0o600)
+    try:
+        _restore(job, cfg, bdir, manifest, by_id, selections, keyfile)
+    finally:
+        if keyfile:
+            try:
+                os.unlink(keyfile)
+            except OSError:
+                pass
+
+
+def _restore(job, cfg, bdir, manifest, by_id, selections, keyfile):
+    n = len(selections)
+    if keyfile:
+        job.step = "Prüfe Schlüssel"
+        for x in selections:
+            it_ = by_id.get(x["id"], {})
+            if it_.get("encrypted") and not check_key(keyfile, os.path.join(bdir, it_["file"])):
+                raise RuntimeError("Der Schlüssel passt nicht zu diesem Backup.")
     sizes = {i["id"]: os.path.getsize(os.path.join(bdir, i["file"])) for i in manifest["items"]
              if os.path.isfile(os.path.join(bdir, i["file"]))}
     grand = sum(sizes.get(s_["id"], 0) for s_ in selections) or 1
@@ -831,7 +927,7 @@ def run_restore(job, cfg, name, selections):
         def prog(done, total, base=base):
             job.report(base + done, grand)
 
-        extract_archive(job, os.path.join(bdir, it["file"]), target, only, flash, prog, it.get("sha256"))
+        extract_archive(job, os.path.join(bdir, it["file"]), target, only, flash, prog, it.get("sha256"), keyfile)
         base += sizes.get(it["id"], 0)
         job.say("  fertig: %s" % it["id"])
     job.progress = 100

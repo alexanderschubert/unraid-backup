@@ -42,7 +42,7 @@ def load_config():
     try:
         with open(CONFIG_FILE) as f:
             saved = json.load(f)
-        for k in ("destination", "compression", "retention", "stop_containers", "stop_vms", "schedule", "notify"):
+        for k in ("destination", "compression", "retention", "stop_containers", "stop_vms", "schedule", "notify", "encryption"):
             if k in saved:
                 cfg[k] = saved[k]
         if isinstance(saved.get("share"), dict):
@@ -102,6 +102,15 @@ def sanitize_config(c):
         if new["enabled"]:
             validate_share(new)
         cfg["share"] = new
+    enc = c.get("encryption")
+    if isinstance(enc, dict):
+        rec = str(enc.get("recipient", "")).strip()
+        on = bool(enc.get("enabled"))
+        if rec and not engine.AGE_RE.match(rec):
+            raise ValueError("Ungültiger öffentlicher Schlüssel (muss mit age1… beginnen)")
+        if on and not rec:
+            raise ValueError("Zum Aktivieren der Verschlüsselung fehlt der öffentliche Schlüssel")
+        cfg["encryption"] = {"enabled": on, "recipient": rec}
     nt = c.get("notify")
     if isinstance(nt, dict):
         old = {t.get("id"): t for t in cfg["notify"].get("targets", [])}
@@ -470,6 +479,18 @@ class Handler(BaseHTTPRequestHandler):
                     new = sanitize_config(body)
                     save_json(CONFIG_FILE, new)
                 return self._send(200, public_config(new))
+        if path == "crypto/generate" and method == "POST":
+            if not engine.which("age-keygen"):
+                raise RuntimeError("age-keygen ist nicht installiert")
+            r = subprocess.run(["age-keygen"], capture_output=True, text=True, timeout=15)
+            pub = re.search(r"public key:\s*(age1[a-z0-9]{58})", r.stdout + r.stderr)
+            priv = re.search(r"(AGE-SECRET-KEY-[A-Z0-9]+)", r.stdout)
+            if not pub or not priv:
+                raise RuntimeError("Schlüsselerzeugung fehlgeschlagen")
+            # Der private Schlüssel wird NICHT gespeichert, nur einmal zurückgegeben.
+            return self._send(200, {"public": pub.group(1), "private": priv.group(1),
+                                    "file": "# Unraid Backup Wiederherstellungsschlüssel – SICHER AUFBEWAHREN!\n"
+                                            "# public key: %s\n%s\n" % (pub.group(1), priv.group(1))})
         if path == "notify/test" and method == "POST":
             stored = {t["id"]: t for t in raw["notify"].get("targets", [])}
             targets = []
@@ -551,7 +572,14 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Bestätigung fehlt")
             name, sels = body["backup"], body["items"]
             engine.resolve_backup(cfg, name)
-            job = JOBS.start("restore", "Wiederherstellung", lambda j: engine.run_restore(j, cfg, name, sels))
+            key = body.get("key") if isinstance(body.get("key"), str) else None
+            enc_ids = {i["id"] for i in engine.load_manifest(cfg, name)["items"] if i.get("encrypted")}
+            if any(x.get("id") in enc_ids for x in sels):
+                if not key or "AGE-SECRET-KEY-" not in key:
+                    raise ValueError("Dieses Backup ist verschlüsselt – bitte den privaten Schlüssel angeben.")
+                if not engine.which("age"):
+                    raise ValueError("'age' ist nicht installiert")
+            job = JOBS.start("restore", "Wiederherstellung", lambda j: engine.run_restore(j, cfg, name, sels, key))
             return self._send(200, job.snapshot())
         if path == "verify/start" and method == "POST":
             name = body["backup"]
@@ -606,7 +634,8 @@ class Handler(BaseHTTPRequestHandler):
             "backups": len(last), "last_backup": last[0] if last else None,
             "next_run": nr.isoformat() if nr else None,
             "schedule_enabled": cfg["schedule"].get("enabled", False),
-            "tools": {n: bool(engine.which(n)) for n in ("zstd", "docker", "virsh", "pigz")},
+            "tools": {n: bool(engine.which(n)) for n in ("zstd", "docker", "virsh", "pigz", "age")},
+            "encryption": cfg.get("encryption", {}).get("enabled", False),
             "gnu_tar": engine.TAR_GNU, "auth": bool(PASSWORD),
             "last_speed": load_state().get("last_speed"),
         }

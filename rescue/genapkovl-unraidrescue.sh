@@ -31,6 +31,7 @@ dosfstools
 cifs-utils
 nfs-utils
 samba-client
+age
 rsync
 iproute2
 eudev
