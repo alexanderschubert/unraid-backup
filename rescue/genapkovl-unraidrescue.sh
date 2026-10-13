@@ -30,6 +30,7 @@ exfatprogs
 dosfstools
 cifs-utils
 nfs-utils
+samba-client
 rsync
 iproute2
 APKS

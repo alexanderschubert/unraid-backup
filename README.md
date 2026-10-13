@@ -17,6 +17,17 @@ Dazu ein **Inventar** (Container, VMs, Plugins) und die VM-XMLs als Klartext im 
 Archive sind normale `tar.zst`-Dateien mit SHA-256-Prüfsumme – man kommt auch ohne dieses Programm
 heran (siehe `RESTORE.txt` im Backup-Ordner).
 
+## Backup-Ziel: Netzwerk-Freigabe
+
+Unter *Einstellungen → Wohin sichern?* wählst du eine **SMB- oder NFS-Freigabe** (Server, Freigabe,
+Unterordner, Zugangsdaten; bei SMB mit „Suchen“-Knopf und „Verbindung testen“). Das Programm bindet
+sie bei Bedarf selbst ein, sichert dorthin und liest beim Wiederherstellen von dort – im Docker- wie im
+Rescue-Modus. Alle Backups der Freigabe erscheinen unter *Wiederherstellen*.
+
+- Im Docker-Container wird dafür `--cap-add=SYS_ADMIN` benötigt (im Template/Compose enthalten).
+- Das Passwort liegt nur in `config.json` (Rechte 600) und wird nie an die GUI zurückgeliefert.
+- Alternativ geht weiterhin ein lokaler Ordner (z. B. ein per Unassigned Devices eingebundenes Laufwerk).
+
 ## Zwei Betriebsarten
 
 ### 1. Docker-Container auf dem laufenden Unraid (tägliche Backups, Zeitplan)
@@ -62,9 +73,9 @@ sh /pfad/zum/ventoy-stick/app/run-rescue.sh
 
 1. Frischen Unraid-Stick mit dem offiziellen USB Creator erstellen.
 2. Vom Rescue-Stick booten, im Browser öffnen.
-3. **Laufwerke**: Backup-Medium und neuen Unraid-Stick (Label `UNRAID`) einbinden.
-4. **Einstellungen**: Backup-Ziel auf das eingebundene Medium setzen (`/mnt/ub/<name>`).
-5. **Wiederherstellen**: Backup wählen → „Unraid-Stick“ → Ziel = eingebundener Stick, *Nur Konfiguration*.
+3. **Einstellungen**: Backup-Ziel = deine Netzwerk-Freigabe eintragen, „Verbindung testen“, speichern.
+4. **Laufwerke**: den neuen Unraid-Stick (Label `UNRAID`) einbinden.
+5. **Wiederherstellen**: Backup wählen → „Unraid-Stick“ → Ziel = eingebundener Stick (`/mnt/ub/<name>`), *Nur Konfiguration*.
 6. Mit dem neuen Stick Unraid starten, Array starten.
 7. Appdata/VMs zurückspielen (Container-Modus von hier aus) und Container über
    *Apps → Previous Apps* neu installieren.

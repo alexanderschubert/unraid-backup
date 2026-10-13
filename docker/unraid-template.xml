@@ -5,6 +5,7 @@
   <Registry/>
   <Network>bridge</Network>
   <Privileged>false</Privileged>
+  <ExtraParams>--cap-add=SYS_ADMIN</ExtraParams>
   <Support/>
   <Overview>Komplett-Backup und Wiederherstellung für Unraid: Stick-Konfiguration, Appdata, VMs, Plugins. Moderne Web-GUI.</Overview>
   <Category>Backup: Tools:</Category>

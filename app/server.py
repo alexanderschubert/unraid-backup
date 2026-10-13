@@ -44,6 +44,8 @@ def load_config():
         for k in ("destination", "compression", "retention", "stop_containers", "stop_vms", "schedule"):
             if k in saved:
                 cfg[k] = saved[k]
+        if isinstance(saved.get("share"), dict):
+            cfg["share"] = {**cfg["share"], **saved["share"]}
         known = {i["id"]: i for i in cfg["items"]}
         merged = []
         for it in saved.get("items", []):
@@ -59,7 +61,8 @@ def load_config():
 def save_json(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
-    with open(tmp, "w") as f:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)   # enthält ggf. Share-Passwort
+    with os.fdopen(fd, "w") as f:
         json.dump(data, f, indent=2)
     os.replace(tmp, path)
 
@@ -83,6 +86,21 @@ def sanitize_config(c):
     for k in ("stop_containers", "stop_vms"):
         if isinstance(c.get(k), bool):
             cfg[k] = c[k]
+    sh = c.get("share")
+    if isinstance(sh, dict):
+        old = cfg["share"]
+        new = {"enabled": bool(sh.get("enabled")),
+               "type": sh.get("type") if sh.get("type") in ("smb", "nfs") else "smb",
+               "host": str(sh.get("host", "")).strip(), "share": str(sh.get("share", "")).strip(),
+               "subpath": "/".join(p for p in str(sh.get("subpath", "")).split("/") if p and p != "."),
+               "user": str(sh.get("user", "")).strip(),
+               "password": sh["password"] if sh.get("password") else old.get("password", ""),
+               "smb_version": sh.get("smb_version") if sh.get("smb_version") in ("", "1.0", "2.0", "2.1", "3.0", "3.1.1") else ""}
+        if ".." in new["subpath"].split("/"):
+            raise ValueError("Unterordner darf kein '..' enthalten")
+        if new["enabled"]:
+            validate_share(new)
+        cfg["share"] = new
     s = c.get("schedule")
     if isinstance(s, dict) and re.match(r"^\d{2}:\d{2}$", str(s.get("time", ""))):
         cfg["schedule"] = {"enabled": bool(s.get("enabled")), "time": s["time"],
@@ -140,11 +158,126 @@ def scheduler_loop():
             st["last_scheduled"] = key
             save_json(STATE_FILE, st)
             ids = [i["id"] for i in cfg["items"] if i.get("enabled")]
-            JOBS.start("backup", "Geplantes Backup", lambda job: engine.run_backup(job, cfg, ids))
+
+            def scheduled(job, cfg=cfg, ids=ids):
+                job.say("Geplanter Lauf")
+                engine.run_backup(job, effective(cfg), ids)
+            JOBS.start("backup", "Geplantes Backup", scheduled)
         except engine.Busy:
             pass
         except Exception as e:  # noqa
             print("scheduler:", e, file=sys.stderr)
+
+
+# --------------------------------------------------------------------------
+# Netzwerk-Freigabe als Backup-Ziel
+# --------------------------------------------------------------------------
+SHARE_MP = "/mnt/ub/share"
+HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def validate_share(s):
+    if not HOST_RE.match(s["host"]):
+        raise ValueError("Ungültiger Server (IP oder Name)")
+    if s["type"] == "smb" and not re.match(r"^[A-Za-z0-9._ $-]+$", s["share"]):
+        raise ValueError("Ungültiger Freigabename")
+    if s["type"] == "nfs" and not re.match(r"^/[A-Za-z0-9._/-]*$", s["share"]):
+        raise ValueError("NFS-Export muss mit / beginnen, z. B. /mnt/user/backups")
+
+
+def share_source(s):
+    return "//%s/%s" % (s["host"], s["share"]) if s["type"] == "smb" else "%s:%s" % (s["host"], s["share"])
+
+
+def mounted_source(mp):
+    try:
+        with open("/proc/mounts") as f:
+            for line in f:
+                p = line.split()
+                if len(p) > 1 and p[1] == mp:
+                    return p[0].replace("\\040", " ")
+    except OSError:
+        pass
+    return None
+
+
+def mount_network(kind, host, share, mp, user="", password="", vers=""):
+    os.makedirs(mp, exist_ok=True)
+    creds = None
+    if kind == "smb":
+        creds = tempfile.NamedTemporaryFile("w", delete=False)
+        os.chmod(creds.name, 0o600)
+        if user:
+            creds.write("username=%s\npassword=%s\n" % (user, password))
+        else:
+            creds.write("username=guest\npassword=\n")
+        creds.close()
+        opts = "credentials=%s,iocharset=utf8" % creds.name + ("" if user else ",guest")
+        if vers:
+            opts += ",vers=" + vers
+        cmd = ["mount", "-t", "cifs", "//%s/%s" % (host, share), mp, "-o", opts]
+    else:
+        cmd = ["mount", "-t", "nfs", "-o", "nolock", "%s:%s" % (host, share), mp]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("Zeitüberschreitung – Server nicht erreichbar?")
+    except FileNotFoundError:
+        raise RuntimeError("mount ist nicht verfügbar (Container braucht --cap-add=SYS_ADMIN und cifs-utils/nfs-utils)")
+    finally:
+        if creds:
+            os.unlink(creds.name)
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout).strip()
+        if "operation not permitted" in msg.lower() or "permission denied" in msg.lower() and kind == "smb" and not user:
+            msg += " – Zugriff verweigert: Benutzer/Passwort prüfen bzw. Container mit --cap-add=SYS_ADMIN starten."
+        raise RuntimeError(msg or "mount fehlgeschlagen")
+
+
+def ensure_share(s):
+    """Bindet die konfigurierte Freigabe ein (falls nötig) und liefert den Mountpoint."""
+    src = share_source(s)
+    cur = mounted_source(SHARE_MP)
+    if cur == src:
+        return SHARE_MP
+    if cur:
+        subprocess.run(["umount", SHARE_MP], capture_output=True)
+    mount_network(s["type"], s["host"], s["share"], SHARE_MP, s.get("user", ""), s.get("password", ""), s.get("smb_version", ""))
+    return SHARE_MP
+
+
+def effective(cfg, strict=True):
+    """cfg mit aufgelöstem Ziel: bei aktivierter Freigabe wird diese eingebunden."""
+    s = cfg.get("share", {})
+    if not s.get("enabled"):
+        return cfg
+    try:
+        mp = ensure_share(s)
+    except Exception as e:  # noqa
+        if strict:
+            raise RuntimeError("Freigabe %s nicht erreichbar: %s" % (share_source(s), e))
+        return dict(cfg, destination=SHARE_MP, share_error=str(e))
+    dest = os.path.join(mp, s.get("subpath", "")) if s.get("subpath") else mp
+    return dict(cfg, destination=dest)
+
+
+def public_config(cfg):
+    out = json.loads(json.dumps(cfg))
+    out["share"]["has_password"] = bool(out["share"].pop("password", ""))
+    return out
+
+
+def list_smb_shares(host, user, password):
+    if not HOST_RE.match(host):
+        raise ValueError("Ungültiger Server")
+    if not engine.which("smbclient"):
+        raise RuntimeError("smbclient ist nicht installiert")
+    cmd = ["smbclient", "-g", "-L", "//" + host] + (["-U", "%s%%%s" % (user, password)] if user else ["-N"])
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    names = [l.split("|")[1] for l in r.stdout.splitlines() if l.startswith("Disk|")]
+    if not names and r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout).strip() or "Keine Freigaben gefunden")
+    return names
 
 
 # --------------------------------------------------------------------------
@@ -170,21 +303,11 @@ def do_mount(body):
             raise ValueError("Ungültiges Gerät")
         cmd = ["mount"] + (["-o", "ro"] if body.get("readonly") else []) + [dev, mp]
         creds = None
-    elif kind == "smb":
-        host, share = str(body.get("host", "")), str(body.get("share", ""))
-        if not re.match(r"^[A-Za-z0-9._-]+$", host) or not re.match(r"^[A-Za-z0-9._ $-]+$", share):
-            raise ValueError("Ungültiger Host oder Freigabename")
-        creds = tempfile.NamedTemporaryFile("w", delete=False)
-        os.chmod(creds.name, 0o600)
-        creds.write("username=%s\npassword=%s\n" % (body.get("user", "guest"), body.get("password", "")))
-        creds.close()
-        cmd = ["mount", "-t", "cifs", "//%s/%s" % (host, share), mp, "-o", "credentials=" + creds.name + ",iocharset=utf8"]
-    elif kind == "nfs":
-        host, export = str(body.get("host", "")), str(body.get("share", ""))
-        if not re.match(r"^[A-Za-z0-9._-]+$", host) or not re.match(r"^/[A-Za-z0-9._/-]*$", export):
-            raise ValueError("Ungültiger Host oder Export")
-        cmd = ["mount", "-t", "nfs", "-o", "nolock", "%s:%s" % (host, export), mp]
-        creds = None
+    elif kind in ("smb", "nfs"):
+        host, share = str(body.get("host", "")).strip(), str(body.get("share", "")).strip()
+        validate_share({"type": kind, "host": host, "share": share})
+        mount_network(kind, host, share, mp, str(body.get("user", "")), str(body.get("password", "")))
+        return mp
     else:
         raise ValueError("Unbekannter Typ")
     try:
@@ -284,17 +407,32 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- API ---------------------------------------------------------------
     def _api(self, method, path, q, body):
-        cfg = load_config()
+        raw = load_config()
         if path == "status" and method == "GET":
-            return self._send(200, self._status(cfg))
+            return self._send(200, self._status(effective(raw, strict=False)))
         if path == "config":
             if method == "GET":
-                return self._send(200, cfg)
+                return self._send(200, public_config(raw))
             if method == "PUT":
                 with _cfg_lock:
                     new = sanitize_config(body)
                     save_json(CONFIG_FILE, new)
-                return self._send(200, new)
+                return self._send(200, public_config(new))
+        if path == "share/test" and method == "POST":
+            s = {**raw["share"], **{k: body.get(k, "") for k in ("type", "host", "share", "user", "smb_version")}}
+            if body.get("password"):
+                s["password"] = body["password"]
+            validate_share(s)
+            mp = ensure_share(s)
+            dest = os.path.join(mp, "/".join(p for p in str(body.get("subpath", "")).split("/") if p and p != "..")) 
+            writable = os.access(mp, os.W_OK)
+            found = len(engine.list_backups({"destination": dest})) if os.path.isdir(dest) else 0
+            return self._send(200, {"ok": True, "writable": writable, "backups": found,
+                                    **engine.disk_usage(mp)})
+        if path == "share/list" and method == "POST":
+            pw = body.get("password") or raw["share"].get("password", "")
+            return self._send(200, {"shares": list_smb_shares(str(body.get("host", "")).strip(), str(body.get("user", "")), pw)})
+        cfg = effective(raw)
         if path == "items" and method == "GET":
             out = []
             for it in cfg["items"]:
@@ -371,6 +509,8 @@ class Handler(BaseHTTPRequestHandler):
             "mode": MODE, "hostname": engine.hostname(), "unraid_version": engine.unraid_version(),
             "destination": {"path": cfg["destination"], "exists": os.path.isdir(cfg["destination"]),
                             "writable": os.access(cfg["destination"], os.W_OK),
+                            "share": share_source(cfg["share"]) if cfg["share"].get("enabled") else None,
+                            "error": cfg.get("share_error"),
                             **engine.disk_usage(cfg["destination"])},
             "backups": len(last), "last_backup": last[0] if last else None,
             "next_run": nr.isoformat() if nr else None,

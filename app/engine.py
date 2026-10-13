@@ -61,6 +61,9 @@ def default_items():
 def default_config():
     return {
         "destination": env("UB_DEST", "/backups"),
+        # Netzwerk-Freigabe als Ziel (ersetzt "destination", wenn enabled)
+        "share": {"enabled": False, "type": "smb", "host": "", "share": "", "subpath": "unraid-backups",
+                  "user": "", "password": "", "smb_version": ""},
         "compression": "zstd",       # zstd | gzip | none
         "retention": 7,
         "stop_containers": True,

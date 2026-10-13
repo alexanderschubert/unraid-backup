@@ -185,7 +185,8 @@ const PAGES = {
     const d = st.destination, used = d.total ? (1 - d.free / d.total) * 100 : 0;
     const lb = st.last_backup;
     const warns = [];
-    if (!d.exists) warns.push(["bad", `Das Backup-Ziel ${d.path} existiert nicht. Bitte unter „Einstellungen“ festlegen${st.mode === "rescue" ? " bzw. unter „Laufwerke“ einbinden" : ""}.`]);
+    if (d.error) warns.push(["bad", `Die Netzwerk-Freigabe ${d.share} ist nicht erreichbar: ${d.error}`]);
+    else if (!d.share && !d.exists) warns.push(["bad", `Das Backup-Ziel ${d.path} existiert nicht. Bitte unter „Einstellungen“ eine Freigabe oder einen Ordner wählen.`]);
     else if (!d.writable) warns.push(["warn", `Das Backup-Ziel ${d.path} ist nicht beschreibbar (nur Wiederherstellung möglich).`]);
     if (!st.tools.zstd) warns.push(["warn", "zstd ist nicht installiert – es wird gzip verwendet (langsamer, größer)."]);
     if (st.mode !== "rescue" && !st.tools.docker) warns.push(["info", "Docker-Socket nicht eingebunden – Container können nicht automatisch gestoppt werden."]);
@@ -195,7 +196,7 @@ const PAGES = {
       warns.map(([c, m]) => h("div", { class: "notice " + c }, m)),
       h("div", { class: "grid g4" },
         stat("Letztes Backup", lb ? fmtAgo(lb.created) : "Noch keins", lb ? `${fmtDate(lb.created)} · ${fmtBytes(lb.size)}` : "Erstelle jetzt dein erstes Backup"),
-        stat("Gespeicherte Backups", String(st.backups), "im Ziel " + d.path),
+        stat("Gespeicherte Backups", String(st.backups), d.share ? `auf ${d.share}` : "im Ziel " + d.path),
         stat("Speicherplatz im Ziel", fmtBytes(d.free) + " frei", `von ${fmtBytes(d.total)}`, h("div", { class: "bar" }, h("i", { style: `width:${used}%` }))),
         stat("Zeitplan", st.schedule_enabled && st.next_run ? fmtDate(st.next_run) : "Aus", st.schedule_enabled ? "nächster Lauf" : "Automatische Backups sind deaktiviert")),
       h("h3", { style: "margin-top:28px" }, "Was auf diesem Server läuft"),
@@ -240,7 +241,7 @@ const PAGES = {
           h("tr", { class: "click" + (S.sel === b.name ? " sel" : ""), onclick: () => { S.sel = b.name; draw(); showDetail(b.name); } },
             h("td", {}, h("b", {}, fmtDate(b.created)), h("div", { class: "muted" }, `${b.host} · Unraid ${b.unraid_version || "?"}`)),
             h("td", { style: "text-align:right" }, fmtBytes(b.size), h("div", { class: "muted" }, b.items.map((i) => i.id).join(", "))))))) :
-          h("div", { class: "empty" }, "Im Ziel wurden keine Backups gefunden.", h("br"), "Prüfe den Zielpfad unter Einstellungen" + (S.status?.mode === "rescue" ? " bzw. binde das Laufwerk unter „Laufwerke“ ein." : ".")));
+          h("div", { class: "empty" }, "Im Ziel wurden keine Backups gefunden.", h("br"), "Wähle unter „Einstellungen“ die Netzwerk-Freigabe, auf der deine Backups liegen."));
     };
     const showDetail = guard(async (name) => {
       const m = await get("backup?name=" + encodeURIComponent(name));
@@ -294,6 +295,47 @@ const PAGES = {
     const dest = h("input", { type: "text", value: c.destination, oninput: (e) => { c.destination = e.target.value; } });
     const sw = (label, sub, key, obj = c) => h("label", { class: "switch field" },
       h("input", { type: "checkbox", checked: obj[key], onchange: (e) => { obj[key] = e.target.checked; } }), h("div", {}, label, h("small", {}, sub)));
+    const destBox = h("div", {});
+    const drawDest = () => {
+      if (!c.share.enabled) {
+        destBox.replaceChildren(h("div", { class: "field" }, h("label", { class: "f" }, "Backup-Ziel (Ordner)"),
+          h("div", { class: "row", style: "flex-wrap:nowrap" }, dest, h("button", { class: "btn", onclick: () => pickFolder(c.destination, (v) => { c.destination = v; dest.value = v; }) }, "Wählen"))));
+        return;
+      }
+      const sh = c.share;
+      const shareIn = h("input", { type: "text", value: sh.share, placeholder: sh.type === "nfs" ? "/mnt/user/backups" : "backups", oninput: (e) => { sh.share = e.target.value; } });
+      const result = h("div", { style: "margin-top:10px" });
+      const field = (label, input) => h("div", { class: "field" }, h("label", { class: "f" }, label), input);
+      const body = () => ({ type: sh.type, host: sh.host, share: sh.share, subpath: sh.subpath, user: sh.user, password: sh.password || "", smb_version: sh.smb_version });
+      destBox.replaceChildren(
+        h("div", { class: "grid", style: "grid-template-columns:1fr 2fr" },
+          field("Typ", h("select", { onchange: (e) => { sh.type = e.target.value; drawDest(); } },
+            h("option", { value: "smb", selected: sh.type === "smb" }, "SMB / CIFS (Windows, NAS, Unraid)"),
+            h("option", { value: "nfs", selected: sh.type === "nfs" }, "NFS"))),
+          field("Server (IP oder Name)", h("input", { type: "text", value: sh.host, placeholder: "192.168.1.20", oninput: (e) => { sh.host = e.target.value; } }))),
+        field(sh.type === "nfs" ? "Export-Pfad" : "Freigabe", h("div", { class: "row", style: "flex-wrap:nowrap" }, shareIn,
+          sh.type === "smb" ? h("button", { class: "btn", onclick: guard(async () => {
+            const r = await api("POST", "share/list", { host: sh.host, user: sh.user, password: sh.password || "" });
+            if (!r.shares.length) return toast("Keine Freigaben gefunden", true);
+            modal((box, close) => box.append(h("h2", {}, "Freigaben auf " + sh.host),
+              h("div", { class: "pathlist" }, r.shares.map((n) => h("div", { onclick: () => { sh.share = n; shareIn.value = n; close(); } }, "📁 " + n))),
+              h("div", { class: "row" }, h("span", { class: "spacer" }), h("button", { class: "btn", onclick: close }, "Schließen"))));
+          }) }, "Suchen") : null)),
+        field("Unterordner in der Freigabe", h("input", { type: "text", value: sh.subpath, placeholder: "unraid-backups", oninput: (e) => { sh.subpath = e.target.value; } })),
+        sh.type === "smb" ? h("div", { class: "grid", style: "grid-template-columns:1fr 1fr" },
+          field("Benutzer (leer = Gast)", h("input", { type: "text", value: sh.user, autocomplete: "off", oninput: (e) => { sh.user = e.target.value; } })),
+          field("Passwort", h("input", { type: "password", autocomplete: "new-password", placeholder: sh.has_password ? "•••••••• (gespeichert)" : "", oninput: (e) => { sh.password = e.target.value; } }))) : null,
+        h("button", { class: "btn", onclick: guard(async () => {
+          result.replaceChildren(h("span", { class: "muted" }, "Verbinde …"));
+          try {
+            const r = await api("POST", "share/test", body());
+            result.replaceChildren(h("div", { class: "notice " + (r.writable ? "info" : "warn") },
+              r.writable ? "✔ Verbunden, beschreibbar. " : "Verbunden, aber nur lesbar. ",
+              fmtBytes(r.free) + " frei. ", r.backups ? `${r.backups} Backup(s) gefunden.` : "Noch keine Backups dort."));
+          } catch (e) { result.replaceChildren(h("div", { class: "notice bad" }, e.message)); }
+        }) }, "Verbindung testen"), result);
+    };
+    drawDest();
     const itemsBox = h("div", {});
     const drawItems = () => itemsBox.replaceChildren(h("table", {}, h("tbody", {}, c.items.map((it, ix) => h("tr", {},
       h("td", { style: "width:36px" }, h("input", { type: "checkbox", checked: it.enabled, title: "Standardmäßig sichern", onchange: (e) => { it.enabled = e.target.checked; } })),
@@ -313,8 +355,11 @@ const PAGES = {
         h("button", { class: "btn primary", onclick: guard(async () => { S.config = await api("PUT", "config", c); toast("Gespeichert"); S.status = await get("status"); }) }, "Speichern")),
       h("div", { class: "grid g2" },
         h("div", { class: "card" }, h("h2", {}, "Ziel & Verhalten"),
-          h("div", { class: "field" }, h("label", { class: "f" }, "Backup-Ziel (Ordner)"),
-            h("div", { class: "row", style: "flex-wrap:nowrap" }, dest, h("button", { class: "btn", onclick: () => pickFolder(c.destination, (v) => { c.destination = v; dest.value = v; }) }, "Wählen"))),
+          h("div", { class: "field" }, h("label", { class: "f" }, "Wohin sichern?"),
+            h("select", { onchange: (e) => { c.share.enabled = e.target.value === "share"; drawDest(); } },
+              h("option", { value: "share", selected: c.share.enabled }, "Netzwerk-Freigabe (SMB / NFS)"),
+              h("option", { value: "local", selected: !c.share.enabled }, "Lokaler Ordner / bereits eingebundenes Laufwerk"))),
+          destBox,
           h("div", { class: "field" }, h("label", { class: "f" }, "Kompression"),
             h("select", { onchange: (e) => { c.compression = e.target.value; } },
               [["zstd", "zstd (schnell, empfohlen)"], ["gzip", "gzip"], ["none", "Keine"]].map(([v, t]) => h("option", { value: v, selected: c.compression === v }, t)))),
@@ -383,7 +428,7 @@ const PAGES = {
         h("li", {}, h("b", {}, "Backup-Medium bereithalten"), "USB-Platte, NAS-Freigabe oder ein Share auf einem anderen Server mit deinem Backup-Ordner ", code("unraid-backup/"), "."),
         h("li", {}, h("b", {}, "Neuen Unraid-Stick erstellen"), "Mit dem offiziellen USB Creator von Unraid einen frischen Stick erzeugen (Lizenz-Hinweis unten)."),
         h("li", {}, h("b", {}, "Rescue-System starten"), "Vom Ventoy-Stick mit dieser ISO booten, im Browser ", code("http://<IP>:8787"), " öffnen (IP steht auf dem Bildschirm)."),
-        h("li", {}, h("b", {}, "Laufwerke einbinden"), "Unter „Laufwerke“ das Backup-Medium und den neuen Unraid-Stick (Label UNRAID) einbinden. Danach unter „Einstellungen“ das Backup-Ziel setzen."),
+        h("li", {}, h("b", {}, "Freigabe wählen"), "Unter „Einstellungen“ → Backup-Ziel → „Netzwerk-Freigabe“: Server, Freigabe und Zugangsdaten eintragen, „Verbindung testen“. Danach erscheinen alle Backups unter „Wiederherstellen“. Den neuen Unraid-Stick (Label UNRAID) bindest du unter „Laufwerke“ ein."),
         h("li", {}, h("b", {}, "Stick-Konfiguration zurückspielen"), "„Wiederherstellen“ → Backup wählen → nur „Unraid-Stick“ → Ziel auf den eingebundenen neuen Stick setzen (z. B. ", code("/mnt/ub/UNRAID"), ")."),
         h("li", {}, h("b", {}, "Unraid starten"), "Mit dem neuen Stick booten. Array-Zuordnung, Netzwerk, Shares, Benutzer und Plugins sind wieder da. Array starten."),
         h("li", {}, h("b", {}, "Appdata & VMs zurückholen"), "Dieses Programm als Docker-Container wieder starten (Template ist im Stick-Backup) und Appdata, VM-Definitionen und ggf. VM-Disks wiederherstellen – oder bereits im Rescue-System auf einen Cache-Pool."),
