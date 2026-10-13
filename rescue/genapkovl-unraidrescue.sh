@@ -33,6 +33,23 @@ nfs-utils
 samba-client
 rsync
 iproute2
+eudev
+udev-init-scripts
+udev-init-scripts-openrc
+xorg-server
+xinit
+xf86-input-libinput
+xf86-video-vesa
+xf86-video-fbdev
+mesa-dri-gallium
+mesa-egl
+mesa-gbm
+openbox
+firefox
+font-dejavu
+setxkbmap
+xset
+dbus
 APKS
 
 cp -r "$UB_SRC" "$tmp"/opt/unraid-backup
@@ -41,12 +58,14 @@ chmod 755 "$tmp"/opt/unraid-backup/run-rescue.sh
 makefile root:root 0755 "$tmp"/etc/local.d/10-unraid-backup.start <<'START'
 #!/bin/sh
 ( sh /opt/unraid-backup/run-rescue.sh > /var/log/unraid-backup.log 2>&1 & )
+( sh /opt/unraid-backup/kiosk.sh > /var/log/kiosk.log 2>&1 & )
 START
 
 rc_add devfs sysinit
 rc_add dmesg sysinit
-rc_add mdev sysinit
-rc_add hwdrivers sysinit
+rc_add udev sysinit
+rc_add udev-trigger sysinit
+rc_add udev-settle sysinit
 rc_add modloop sysinit
 
 rc_add hwclock boot
@@ -56,6 +75,8 @@ rc_add hostname boot
 rc_add bootmisc boot
 rc_add syslog boot
 
+rc_add udev-postmount default
+rc_add dbus default
 rc_add local default
 
 rc_add mount-ro shutdown

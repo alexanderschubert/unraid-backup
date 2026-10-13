@@ -4,6 +4,7 @@
 DIR="$(cd "$(dirname "$0")" && pwd)"
 export UB_MODE=rescue UB_PORT="${UB_PORT:-8787}" UB_CONFIG_DIR="${UB_CONFIG_DIR:-/tmp/ub-config}" UB_DEST="${UB_DEST:-/mnt/ub/backup}"
 mkdir -p "$UB_CONFIG_DIR" /mnt/ub
+ip link set lo up 2>/dev/null   # Loopback für den lokalen Kiosk-Browser
 for n in /sys/class/net/*; do
   i="$(basename "$n")"; [ "$i" = lo ] && continue
   ip link set "$i" up 2>/dev/null

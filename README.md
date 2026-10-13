@@ -58,8 +58,9 @@ Stick und Shares – nicht ins Internet stellen.
 sh rescue/build-iso.sh        # erzeugt rescue/out/*.iso (Alpine Linux + diese App)
 ```
 
-ISO einfach auf den Ventoy-Stick kopieren, davon booten (BIOS und UEFI). Auf dem Bildschirm
-erscheint die URL (`http://<ip>:8787`). Dasselbe ISO lässt sich mit `dd`/Balena Etcher auch
+ISO einfach auf den Ventoy-Stick kopieren, davon booten (BIOS und UEFI). Nach ca. einer Minute
+startet die GUI **automatisch im Vollbild auf dem Bildschirm des Servers** (Kiosk-Modus, deutsches
+Tastaturlayout). Zusätzlich ist sie im Netz unter `http://<ip>:8787` erreichbar. Benötigt ca. 4 GB RAM. Dasselbe ISO lässt sich mit `dd`/Balena Etcher auch
 direkt auf einen eigenen Stick schreiben.
 
 **Variante B – ohne ISO-Bau:** Den Ordner `app/` auf die Daten-Partition des Ventoy-Sticks legen,
