@@ -434,11 +434,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"shares": list_smb_shares(str(body.get("host", "")).strip(), str(body.get("user", "")), pw)})
         cfg = effective(raw)
         if path == "items" and method == "GET":
+            want_children = q.get("children", ["0"])[0] == "1"
             out = []
             for it in cfg["items"]:
                 exists = os.path.isdir(it["path"])
-                out.append({**it, "exists": exists,
-                            "size": engine.SIZES.get(it["id"], it["path"]) if exists else None})
+                row = {**it, "exists": exists,
+                       "size": engine.SIZES.get(it["id"], it["path"]) if exists else None}
+                if want_children and exists:
+                    row["children"] = [
+                        {"name": n, "size": engine.SIZES.get(it["id"] + "/" + n, os.path.join(it["path"], n))}
+                        for n in engine.list_children(it["path"])]
+                out.append(row)
             return self._send(200, out)
         if path == "backups" and method == "GET":
             return self._send(200, engine.list_backups(cfg))
@@ -453,7 +459,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, engine.inventory())
         if path == "backup/start" and method == "POST":
             ids = body.get("items") or [i["id"] for i in cfg["items"] if i.get("enabled")]
-            job = JOBS.start("backup", "Backup", lambda j: engine.run_backup(j, cfg, ids))
+            sel = body.get("selection") if isinstance(body.get("selection"), dict) else {}
+            sel = {k: [str(x) for x in v] for k, v in sel.items() if isinstance(v, list)}
+
+            def run(j):
+                engine.run_backup(j, cfg, ids, sel)
+                if j.result and j.result.get("avg_speed"):
+                    st = load_state()
+                    st["last_speed"] = j.result["avg_speed"]
+                    save_json(STATE_FILE, st)
+            job = JOBS.start("backup", "Backup", run)
             return self._send(200, job.snapshot())
         if path == "restore/start" and method == "POST":
             if body.get("confirm") is not True:
@@ -517,6 +532,7 @@ class Handler(BaseHTTPRequestHandler):
             "schedule_enabled": cfg["schedule"].get("enabled", False),
             "tools": {n: bool(engine.which(n)) for n in ("zstd", "docker", "virsh", "pigz")},
             "gnu_tar": engine.TAR_GNU, "auth": bool(PASSWORD),
+            "last_speed": load_state().get("last_speed"),
         }
 
 

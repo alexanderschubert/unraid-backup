@@ -76,5 +76,21 @@ job = mgr.start("backup", "t", lambda j: engine.run_backup(j, cfg2, ["appdata"])
 while job.state == "running": time.sleep(0.1)
 assert job.state == "error" and "innerhalb" in job.error
 
+# Teilauswahl: nur plex aus appdata, Fortschritt in Bytes
+w(appdata + "/sonarr/config.xml", "S" * 5000)
+cfg3 = dict(cfg, destination=os.path.join(root, "dest3"))
+job = mgr.start("backup", "t", lambda j: engine.run_backup(j, cfg3, ["appdata"], {"appdata": ["plex"]}))
+while job.state == "running": time.sleep(0.1)
+assert job.state == "done", job.error
+assert job.bytes_total > 0 and job.bytes_done <= job.bytes_total
+b3 = engine.list_backups(cfg3)[0]
+lst = subprocess.run(["tar", "-tzf", os.path.join(engine.resolve_backup(cfg3, b3["name"]), "appdata.tar.gz")], capture_output=True, text=True).stdout
+assert "plex/db.sqlite" in lst and "sonarr" not in lst, lst
+assert engine.load_manifest(cfg3, b3["name"])["items"][0]["include"] == ["plex"]
+# ungültige Auswahl
+job = mgr.start("backup", "t", lambda j: engine.run_backup(j, cfg3, ["appdata"], {"appdata": ["../etc"]}))
+while job.state == "running": time.sleep(0.1)
+assert job.state == "error"
+
 shutil.rmtree(root)
 print("ALLE TESTS OK")

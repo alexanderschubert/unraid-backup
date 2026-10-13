@@ -162,6 +162,12 @@ class Job:
         self.started = time.time()
         self.finished = None
         self.result = None
+        self.bytes_done = 0
+        self.bytes_total = 0
+        self.speed = 0.0          # Bytes/s (geglättet)
+        self.eta = None           # Sekunden
+        self._t_last = None
+        self._b_last = 0
         self._cancel = threading.Event()
         self._procs = []
         self._lock = threading.Lock()
@@ -175,6 +181,23 @@ class Job:
     def check(self):
         if self._cancel.is_set():
             raise Cancelled()
+
+    def report(self, done, total):
+        """Gesamtfortschritt in Bytes; berechnet Geschwindigkeit und Restzeit."""
+        now = time.time()
+        self.bytes_done, self.bytes_total = done, total
+        if total:
+            self.progress = min(done / total * 100, 99.5)
+        if self._t_last is None:
+            self._t_last, self._b_last = now, done
+            return
+        dt = now - self._t_last
+        if dt >= 1.0:
+            inst = max(done - self._b_last, 0) / dt
+            self.speed = inst if not self.speed else self.speed * 0.7 + inst * 0.3
+            self._t_last, self._b_last = now, done
+        if self.speed > 1024 and total > done:
+            self.eta = (total - done) / self.speed
 
     def track(self, proc):
         self._procs.append(proc)
@@ -193,6 +216,8 @@ class Job:
             return {
                 "id": self.id, "kind": self.kind, "title": self.title, "state": self.state,
                 "progress": round(self.progress, 1), "step": self.step, "error": self.error,
+                "bytes_done": self.bytes_done, "bytes_total": self.bytes_total,
+                "speed": self.speed, "eta": self.eta,
                 "started": self.started, "finished": self.finished, "result": self.result,
                 "log": self.log[since:], "next": len(self.log),
             }
@@ -242,15 +267,22 @@ class JobManager:
 # Größen-Cache (du kann auf großen Appdata-Shares dauern)
 # --------------------------------------------------------------------------
 class SizeCache:
+    """Ermittelt Verzeichnisgrößen im Hintergrund (2 Worker, Ergebnis 15 Min. gültig)."""
+
     def __init__(self):
+        import queue
         self.sizes = {}
-        self._running = set()
+        self._q = queue.Queue()
+        self._queued = set()
+        for _ in range(2):
+            threading.Thread(target=self._worker, daemon=True).start()
 
     def get(self, key, path):
         e = self.sizes.get(key)
-        if (not e or e[0] != path or time.time() - e[2] > 900) and key not in self._running:
-            self._running.add(key)
-            threading.Thread(target=self._scan, args=(key, path), daemon=True).start()
+        fresh = e and e[0] == path and time.time() - e[2] < 900
+        if not fresh and key not in self._queued:
+            self._queued.add(key)
+            self._q.put((key, path))
         return e[1] if e and e[0] == path else None
 
     def measure(self, key, path):
@@ -259,6 +291,14 @@ class SizeCache:
             return e[1]
         self._scan(key, path)
         return self.sizes[key][1] if key in self.sizes else 0
+
+    def _worker(self):
+        while True:
+            key, path = self._q.get()
+            try:
+                self._scan(key, path)
+            finally:
+                self._queued.discard(key)
 
     def _scan(self, key, path):
         total = 0
@@ -270,9 +310,17 @@ class SizeCache:
                         total += st.st_blocks * 512 if hasattr(st, "st_blocks") else st.st_size
                     except OSError:
                         pass
-            self.sizes[key] = (path, total, time.time())
-        finally:
-            self._running.discard(key)
+        except OSError:
+            pass
+        self.sizes[key] = (path, total, time.time())
+
+
+def list_children(path, limit=500):
+    try:
+        names = sorted(n for n in os.listdir(path) if os.path.isdir(os.path.join(path, n)) and not os.path.islink(os.path.join(path, n)))
+    except OSError:
+        return []
+    return names[:limit]
 
 
 SIZES = SizeCache()
@@ -390,13 +438,13 @@ def _errors(errf, job, limit=15):
     return lines
 
 
-def create_archive(job, src, out, excludes, sparse, comp_cmd, total_bytes, on_progress):
+def create_archive(job, src, out, excludes, sparse, comp_cmd, total_bytes, on_progress, members=None):
     tar_cmd = ["tar", "-C", src, "--numeric-owner", "-cf", "-"]
     if TAR_GNU:
         tar_cmd.insert(1, "--warning=no-file-changed")
         if sparse:
             tar_cmd.append("--sparse")
-    tar_cmd += ["--exclude=%s" % e for e in excludes] + ["."]
+    tar_cmd += ["--exclude=%s" % e for e in excludes] + (["./" + m for m in members] if members else ["."])
     errf = tempfile.TemporaryFile()
     tar = job.track(subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=errf))
     raw = [0]
@@ -590,7 +638,8 @@ Apps -> "Previous Apps" neu installieren.
 """
 
 
-def run_backup(job, cfg, item_ids):
+def run_backup(job, cfg, item_ids, selection=None):
+    selection = selection or {}
     items = [i for i in cfg["items"] if i["id"] in item_ids]
     if not items:
         raise RuntimeError("Keine Quellen ausgewählt.")
@@ -614,7 +663,6 @@ def run_backup(job, cfg, item_ids):
     ids = {i["id"] for i in items}
     stopped_c, stopped_v = [], []
     manifest_items = []
-    n = len(items)
     try:
         if cfg.get("stop_containers") and ids & {"appdata", "dockerimg"}:
             job.step = "Container stoppen"
@@ -623,31 +671,57 @@ def run_backup(job, cfg, item_ids):
             job.step = "VMs herunterfahren"
             stopped_v = stop_vms(job)
 
-        for idx, it in enumerate(items):
+        # Größen vorab ermitteln -> Gesamtfortschritt und Restzeit in Bytes
+        plan = []
+        for it in items:
             job.check()
-            job.step = it["label"]
             src = it["path"]
             if not os.path.isdir(src):
                 job.say("Übersprungen: %s existiert nicht (%s)" % (it["id"], src), "warn")
                 continue
-            job.say("Sichere %s (%s) …" % (it["id"], src))
-            job.say("  ermittle Größe …")
-            total = SIZES.measure(it["id"], src)
+            members = None
+            if selection.get(it["id"]) is not None:
+                members = []
+                for m in selection[it["id"]]:
+                    if m in ("", ".", "..") or "/" in m or not os.path.isdir(os.path.join(src, m)):
+                        raise RuntimeError("Ungültige Auswahl in %s: %r" % (it["id"], m))
+                    members.append(m)
+                if not members:
+                    job.say("Übersprungen: %s – nichts ausgewählt" % it["id"], "warn")
+                    continue
+            job.step = "Ermittle Größen …"
+            if members is None:
+                total = SIZES.measure(it["id"], src)
+            else:
+                total = sum(SIZES.measure(it["id"] + "/" + m, os.path.join(src, m)) for m in members)
+            plan.append((it, members, total))
+        grand = sum(p[2] for p in plan) or 1
+        job.report(0, grand)
+        job.say("Gesamtumfang ca. %s" % human(grand))
+        done_base = 0
+        t_start = time.time()
 
-            def prog(raw, tot, idx=idx):
-                frac = min(raw / tot, 0.99) if tot else 0.5
-                job.progress = (idx + frac) / n * 100
+        for it, members, total in plan:
+            job.check()
+            job.step = it["label"]
+            src = it["path"]
+            job.say("Sichere %s%s …" % (it["id"], " (%d Ordner)" % len(members) if members is not None else ""))
+
+            def prog(raw, tot, base=done_base, total=total):
+                job.report(base + min(raw, total or raw), grand)
 
             out = os.path.join(part, it["id"] + ext)
             t0 = time.time()
             res = create_archive(job, src, out, it.get("exclude", []), it.get("sparse", False),
-                                 comp_cmd, total, prog)
+                                 comp_cmd, total, prog, members)
+            done_base += max(total, res["bytes_raw"] if not total else 0)
+            job.report(min(done_base, grand), grand)
             job.say("  fertig: %s (%.0fs)" % (human(res["bytes_stored"]), time.time() - t0))
-            manifest_items.append({
-                "id": it["id"], "label": it["label"], "source": src, "file": it["id"] + ext,
-                "exclude": it.get("exclude", []), **res,
-            })
-            job.progress = (idx + 1) / n * 100
+            entry = {"id": it["id"], "label": it["label"], "source": src, "file": it["id"] + ext,
+                     "exclude": it.get("exclude", []), **res}
+            if members is not None:
+                entry["include"] = members
+            manifest_items.append(entry)
 
         if not manifest_items:
             raise RuntimeError("Nichts gesichert – keine der Quellen existiert.")
@@ -670,8 +744,10 @@ def run_backup(job, cfg, item_ids):
         with open(os.path.join(part, "RESTORE.txt"), "w") as f:
             f.write(RESTORE_TXT.format(created=created, host=host, version=manifest["unraid_version"] or "?"))
         os.rename(part, final)
+        dur = max(time.time() - t_start, 1)
         job.result = {"name": "%s/%s" % (host, ts),
-                      "bytes": sum(i["bytes_stored"] for i in manifest_items)}
+                      "bytes": sum(i["bytes_stored"] for i in manifest_items),
+                      "avg_speed": sum(i["bytes_raw"] for i in manifest_items) / dur}
         job.say("Backup abgeschlossen: %s" % human(job.result["bytes"]))
         apply_retention(job, cfg)
     except BaseException:
@@ -694,6 +770,11 @@ def run_restore(job, cfg, name, selections):
     n = len(selections)
     if not n:
         raise RuntimeError("Nichts ausgewählt.")
+    sizes = {i["id"]: os.path.getsize(os.path.join(bdir, i["file"])) for i in manifest["items"]
+             if os.path.isfile(os.path.join(bdir, i["file"]))}
+    grand = sum(sizes.get(s_["id"], 0) for s_ in selections) or 1
+    base = 0
+    job.report(0, grand)
     for idx, sel in enumerate(selections):
         job.check()
         it = by_id.get(sel["id"])
@@ -717,10 +798,11 @@ def run_restore(job, cfg, name, selections):
                 job.say("Bestehende config wird gesichert nach %s" % bak)
                 shutil.copytree(cfgdir, bak)
 
-        def prog(done, total, idx=idx):
-            job.progress = (idx + (done / total if total else 1)) / n * 100
+        def prog(done, total, base=base):
+            job.report(base + done, grand)
 
         extract_archive(job, os.path.join(bdir, it["file"]), target, only, flash, prog, it.get("sha256"))
+        base += sizes.get(it["id"], 0)
         job.say("  fertig: %s" % it["id"])
     job.progress = 100
     job.say("Wiederherstellung abgeschlossen. Siehe Anleitung für die nächsten Schritte.")
@@ -731,6 +813,9 @@ def run_verify(job, cfg, name):
     manifest = load_manifest(cfg, name)
     items = manifest["items"]
     bad = 0
+    grand = sum(i.get("bytes_stored", 0) for i in items) or 1
+    base = 0
+    job.report(0, grand)
     for idx, it in enumerate(items):
         job.check()
         job.step = "Prüfe %s" % it["id"]
@@ -747,7 +832,8 @@ def run_verify(job, cfg, name):
                 job.check()
                 h.update(chunk)
                 done += len(chunk)
-                job.progress = (idx + done / max(total, 1)) / len(items) * 100
+                job.report(base + done, grand)
+        base += total
         ok = h.hexdigest() == it.get("sha256")
         job.say("%s: %s" % (it["id"], "OK" if ok else "PRÜFSUMME FALSCH"), "info" if ok else "error")
         bad += 0 if ok else 1

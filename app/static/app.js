@@ -136,6 +136,13 @@ async function pollJob() {
     renderJob();
   } catch (e) { /* Server kurz weg */ }
 }
+const fmtDur = (sec) => {
+  sec = Math.max(0, Math.round(sec));
+  if (sec < 60) return `${sec} Sek.`;
+  const m = Math.round(sec / 60);
+  if (m < 60) return `${m} Min.`;
+  return `${Math.floor(m / 60)} Std. ${m % 60} Min.`;
+};
 function renderJob() {
   const bar = $("#jobbar");
   const j = S.job;
@@ -144,18 +151,30 @@ function renderJob() {
   const running = j.state === "running";
   const pill = { running: "", done: "ok", error: "bad", cancelled: "warn" }[j.state];
   const label = { running: "läuft", done: "fertig", error: "Fehler", cancelled: "abgebrochen" }[j.state];
+  const pct = j.state === "done" ? 100 : j.progress;
+  const elapsed = ((j.finished || Date.now() / 1000) - j.started);
+  const stats = [];
+  if (j.bytes_total) stats.push(h("span", {}, h("b", {}, fmtBytes(j.bytes_done)), " von " + fmtBytes(j.bytes_total)));
+  if (running && j.speed > 0) stats.push(h("span", {}, fmtBytes(j.speed) + "/s"));
+  if (running && j.eta != null) stats.push(h("span", {}, "noch ca. ", h("b", {}, fmtDur(j.eta))));
+  else if (running) stats.push(h("span", { class: "muted" }, "Restzeit wird berechnet …"));
+  stats.push(h("span", { class: "muted" }, (running ? "vergangen " : "Dauer ") + fmtDur(elapsed)));
+  if (j.state === "error" && j.error) stats.push(h("span", { style: "color:var(--bad)" }, j.error));
   const log = h("div", { class: "log" }, S.logLines.map((l) =>
     h("div", { class: l.level }, h("span", { class: "t" }, new Date(l.t * 1000).toLocaleTimeString("de-DE")), l.msg)));
   bar.replaceChildren(
     h("div", { class: "top" },
       running ? h("div", { class: "spin" }) : null,
       h("b", {}, j.title), h("span", { class: "pill " + pill }, label),
-      h("span", { class: "muted" }, j.step || ""),
-      h("div", { class: "bar" + (running ? " run" : "") }, h("i", { style: `width:${j.progress}%` })),
-      h("span", { class: "mono" }, Math.round(j.progress) + "%"),
+      h("span", { class: "muted step" }, j.step || ""),
+      h("span", { class: "spacer" }),
       h("button", { class: "btn sm", onclick: () => { S.jobOpen = !S.jobOpen; renderJob(); } }, S.jobOpen ? "Log ausblenden" : "Log"),
       running ? h("button", { class: "btn sm danger", onclick: guard(() => api("POST", "job/cancel")) }, "Abbrechen")
               : h("button", { class: "btn sm", onclick: () => { S.dismissed = j.id; renderJob(); } }, "Schließen")),
+    h("div", { class: "progress" },
+      h("div", { class: "bar big" + (running ? " run" : "") }, h("i", { style: `width:${pct}%` })),
+      h("span", { class: "pct" }, Math.round(pct) + " %")),
+    h("div", { class: "stats" }, stats),
     S.jobOpen ? log : null);
   if (S.jobOpen) log.scrollTop = log.scrollHeight;
 }
@@ -198,8 +217,8 @@ function pickFolder(start, onPick) {
 const stat = (title, value, sub, extra, ic) =>
   h("div", { class: "card stat" }, ic ? h("div", { class: "ico" }, icon(ic)) : null, h("h3", {}, title), h("div", { class: "v" }, value), h("div", { class: "s" }, sub), extra);
 
-async function startBackup(ids) {
-  await api("POST", "backup/start", ids ? { items: ids } : {});
+async function startBackup(ids, selection) {
+  await api("POST", "backup/start", ids ? { items: ids, selection: selection || {} } : {});
   S.dismissed = null; S.jobOpen = true; S.logNext = 0; S.logLines = [];
   await pollJob();
 }
@@ -248,23 +267,128 @@ const PAGES = {
   },
 
   async backup() {
-    const items = await get("items");
-    const sel = new Set(items.filter((i) => i.enabled && i.exists).map((i) => i.id));
-    const btn = h("button", { class: "btn primary", onclick: guard(() => startBackup([...sel])) }, icon("save"), "Backup starten");
-    const upd = () => { btn.disabled = !sel.size; };
-    upd();
+    const [items, st] = await Promise.all([get("items?children=1"), get("status")]);
+    const model = new Map();     // id -> {on, kids:Set, it}
+    for (const it of items) {
+      model.set(it.id, { it, on: !!(it.enabled && it.exists), kids: new Set((it.children || []).map((c) => c.name)), open: false });
+    }
+    let filter = "";
+    const sizeCells = new Map(); // key -> [elements]
+    const reg = (key, el) => { (sizeCells.get(key) || sizeCells.set(key, []).get(key)).push(el); return el; };
+    const sizeText = (v) => v == null ? "…" : fmtBytes(v);
+    const childSize = (it, n) => (it.children.find((c) => c.name === n) || {}).size;
+    const itemSel = (m) => {                 // Größe der aktuellen Auswahl in diesem Element (null = noch unbekannt)
+      if (!m.on) return 0;
+      const ch = m.it.children || [];
+      if (!ch.length || m.kids.size === ch.length) return m.it.size;
+      let t = 0;
+      for (const n of m.kids) { const v = childSize(m.it, n); if (v == null) return null; t += v; }
+      return t;
+    };
+    const summary = h("div", { class: "sumbar" });
+    const startBtn = h("button", { class: "btn primary", onclick: guard(async () => {
+      const ids = [], selection = {};
+      for (const [id, m] of model) {
+        if (!m.on) continue;
+        const ch = m.it.children || [];
+        if (ch.length && m.kids.size === 0) continue;
+        ids.push(id);
+        if (ch.length && m.kids.size < ch.length) selection[id] = [...m.kids];
+      }
+      if (!ids.length) return toast("Nichts ausgewählt", true);
+      await startBackup(ids, selection);
+    }) }, icon("save"), "Backup starten");
+    const drawSummary = () => {
+      let total = 0, unknown = false, nSrc = 0, nDirs = 0;
+      for (const m of model.values()) {
+        const v = itemSel(m);
+        if (!m.on || (m.it.children?.length && !m.kids.size)) continue;
+        nSrc++; if (m.it.children?.length) nDirs += m.kids.size;
+        if (v == null) unknown = true; else total += v;
+      }
+      const est = st.last_speed && total ? fmtDur(total / st.last_speed) : null;
+      summary.replaceChildren(
+        h("div", {}, h("b", {}, `${nSrc} Quelle${nSrc === 1 ? "" : "n"}`), nDirs ? ` · ${nDirs} Ordner` : "", " ausgewählt"),
+        h("div", { class: "big" }, (unknown ? "≥ " : "") + fmtBytes(total)),
+        h("div", { class: "muted" }, est ? `geschätzte Dauer ca. ${est}${unknown ? "+" : ""}` : "Dauer wird beim Sichern berechnet"));
+      startBtn.disabled = !nSrc;
+    };
+    const cardFor = (m) => {
+      const it = m.it, ch = it.children || [];
+      const cb = h("input", { type: "checkbox", checked: m.on, disabled: !it.exists });
+      const sync = () => {
+        cb.checked = m.on && (!ch.length || m.kids.size > 0);
+        cb.indeterminate = m.on && ch.length > 0 && m.kids.size > 0 && m.kids.size < ch.length;
+      };
+      const list = h("div", { class: "kids" + (m.open ? "" : " hidden") });
+      const drawKids = () => {
+        list.replaceChildren(...ch.filter((c) => !filter || c.name.toLowerCase().includes(filter)).map((c) => {
+          const k = h("input", { type: "checkbox", checked: m.kids.has(c.name), onchange: (e) => {
+            e.target.checked ? m.kids.add(c.name) : m.kids.delete(c.name);
+            if (m.kids.size && !m.on) m.on = true;
+            sync(); drawSummary();
+          } });
+          return h("label", { class: "kid" }, k, h("span", { class: "nm" }, c.name), reg(it.id + "/" + c.name, h("span", { class: "sz" }, sizeText(c.size))));
+        }));
+      };
+      cb.addEventListener("change", () => {
+        m.on = cb.checked;
+        m.kids = m.on ? new Set(ch.map((c) => c.name)) : new Set();
+        drawKids(); sync(); drawSummary();
+      });
+      m.list = list;
+      m.redraw = () => { drawKids(); };
+      sync(); drawKids();
+      const toggle = ch.length ? h("button", { class: "btn sm", onclick: (e) => {
+        m.open = !m.open; list.classList.toggle("hidden", !m.open);
+        e.target.textContent = m.open ? "Ordner ausblenden" : `${ch.length} Ordner anzeigen`;
+      } }, m.open ? "Ordner ausblenden" : `${ch.length} Ordner anzeigen`) : null;
+      return h("div", { class: "card src" + (it.exists ? "" : " off") },
+        h("div", { class: "srchead" }, cb,
+          h("div", { class: "grow" }, h("b", {}, it.label), h("div", { class: "muted" }, it.hint),
+            h("div", {}, h("code", {}, it.path), it.exists ? null : h("span", { class: "pill warn", style: "margin-left:8px" }, "nicht gefunden"))),
+          h("div", { class: "right" }, reg(it.id, h("div", { class: "big" }, it.exists ? sizeText(it.size) : "–")), toggle)),
+        list);
+    };
+    const cards = h("div", { class: "grid" }, [...model.values()].map(cardFor));
+    drawSummary();
+
+    // Größen laufen im Hintergrund ein -> regelmäßig nachladen
+    let polls = 0;
+    const timer = setInterval(async () => {
+      if (!document.body.contains(cards) || ++polls > 150) return clearInterval(timer);
+      try {
+        const fresh = await get("items?children=1");
+        let pending = false;
+        for (const f of fresh) {
+          const m = model.get(f.id); if (!m) continue;
+          if (f.size != null) { m.it.size = f.size; (sizeCells.get(f.id) || []).forEach((e) => (e.textContent = fmtBytes(f.size))); }
+          else if (f.exists) pending = true;
+          for (const c of f.children || []) {
+            const cur = (m.it.children || []).find((x) => x.name === c.name);
+            if (cur && c.size != null && cur.size == null) { cur.size = c.size; (sizeCells.get(f.id + "/" + c.name) || []).forEach((e) => (e.textContent = fmtBytes(c.size))); }
+            if (c.size == null) pending = true;
+          }
+        }
+        drawSummary();
+        if (!pending) clearInterval(timer);
+      } catch (e) { /* kurz weg */ }
+    }, 2000);
+
+    const search = h("input", { type: "text", placeholder: "Ordner filtern …", style: "max-width:240px", oninput: (e) => {
+      filter = e.target.value.trim().toLowerCase();
+      for (const m of model.values()) {
+        if (filter && m.it.children?.length) m.open = true;
+        if (m.list) m.list.classList.toggle("hidden", !m.open);
+        m.redraw && m.redraw();
+      }
+    } });
     return h("div", {},
-      h("div", { class: "head" }, h("div", {}, h("h1", {}, "Sichern"), h("p", {}, "Wähle, was ins Backup soll.")), btn),
-      h("div", { class: "card" }, h("table", {},
-        h("thead", {}, h("tr", {}, h("th", {}), h("th", {}, "Quelle"), h("th", {}, "Pfad"), h("th", {}, "Größe"))),
-        h("tbody", {}, items.map((i) => h("tr", {},
-          h("td", { style: "width:36px" }, h("input", { type: "checkbox", checked: sel.has(i.id), disabled: !i.exists,
-            onchange: (e) => { e.target.checked ? sel.add(i.id) : sel.delete(i.id); upd(); } })),
-          h("td", {}, h("b", {}, i.label), h("div", { class: "muted" }, i.hint)),
-          h("td", {}, h("code", {}, i.path), i.exists ? null : h("div", {}, h("span", { class: "pill warn" }, "nicht gefunden"))),
-          h("td", {}, i.exists ? fmtBytes(i.size) : "–"))))),
-      h("p", { class: "muted", style: "margin-top:12px" },
-        "Tipp: Wenn „Container vor Backup stoppen“ aktiv ist (Einstellungen), werden Container für Appdata konsistent gesichert und danach wieder gestartet.")));
+      h("div", { class: "head" }, h("div", {}, h("h1", {}, "Sichern"), h("p", {}, "Wähle aus, was ins Backup soll. Ordner lassen sich einzeln abwählen.")), search),
+      cards,
+      h("div", { class: "card sumcard" }, summary, startBtn),
+      h("p", { class: "muted", style: "margin-top:14px" },
+        "Tipp: Mit „Container vor Backup stoppen“ (Einstellungen) werden Container konsistent gesichert und danach wieder gestartet."));
   },
 
   async restore() {
@@ -299,6 +423,7 @@ const PAGES = {
           return h("tr", {},
             h("td", { style: "width:36px" }, h("input", { type: "checkbox", checked: true, onchange: (e) => { p.on = e.target.checked; } })),
             h("td", {}, h("b", {}, i.label), h("div", { class: "muted" }, fmtBytes(i.bytes_stored) + " gespeichert"),
+              i.include ? h("div", { class: "muted" }, "Nur enthalten: " + i.include.join(", ")) : null,
               i.id === "flash" ? h("div", { style: "margin-top:8px" }, h("select", { onchange: (e) => { p.only = e.target.value; } },
                 h("option", { value: "config" }, "Nur Konfiguration (config, extra) – empfohlen für frischen Stick"),
                 h("option", { value: "syslinux" }, "Konfiguration + Boot-Optionen (syslinux)"),

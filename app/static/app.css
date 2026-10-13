@@ -207,3 +207,26 @@ input[type=checkbox]{width:18px;height:18px;accent-color:var(--accent);cursor:po
   .hero{flex-direction:column;align-items:flex-start}
 }
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+/* ---------- Backup-Auswahl & Fortschritt ---------- */
+.src{padding:0;overflow:hidden}
+.src.off{opacity:.6}
+.srchead{display:flex;gap:14px;align-items:flex-start;padding:18px 20px}
+.srchead .grow{flex:1;min-width:0}
+.srchead .right{text-align:right;display:flex;flex-direction:column;gap:8px;align-items:flex-end}
+.big{font-size:20px;font-weight:720;letter-spacing:-.02em}
+.kids{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:2px 18px;padding:6px 20px 16px;
+  border-top:1px solid var(--line);background:var(--panel2);max-height:340px;overflow:auto}
+.kid{display:flex;gap:10px;align-items:center;padding:7px 4px;border-radius:8px;cursor:pointer}
+.kid:hover{background:var(--panel3)}
+.kid .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kid .sz{color:var(--muted);font-variant-numeric:tabular-nums;font-size:13px}
+.sumcard{position:sticky;bottom:14px;display:flex;gap:20px;align-items:center;justify-content:space-between;margin-top:18px;
+  background:color-mix(in srgb,var(--panel) 92%,transparent);backdrop-filter:blur(12px);z-index:5}
+.sumbar{display:flex;gap:26px;align-items:center;flex-wrap:wrap}
+.jobbar .progress{display:flex;gap:14px;align-items:center;margin-top:10px}
+.jobbar .progress .bar{flex:1;margin:0}
+.bar.big{height:14px}
+.pct{font-weight:720;font-size:18px;min-width:56px;text-align:right;font-variant-numeric:tabular-nums}
+.jobbar .stats{display:flex;gap:6px 22px;flex-wrap:wrap;margin-top:8px;font-size:13.5px;font-variant-numeric:tabular-nums}
+.jobbar .step{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:40vw}
