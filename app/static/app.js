@@ -54,10 +54,36 @@ const ICONS = {
   save: '<path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>',
   restore: '<path d="M12 21V9m0 0l-4 4m4-4l4 4M4 7V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v2"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+  shield: '<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/>',
+  alert: '<path d="M12 9v4m0 4h.01M10.3 3.9L2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  stack: '<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5M3 17.5l9 5 9-5"/>',
+  hdd: '<path d="M3 14l2.5-8A2 2 0 0 1 7.4 4.5h9.2a2 2 0 0 1 1.9 1.5L21 14"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 17h.01"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4l1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4m11.4-11.4l1.4-1.4"/>',
+  moon: '<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5z"/>',
+  auto: '<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor"/>',
   disk: '<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="15" r="1"/><path d="M12 15h6"/>',
   book: '<path d="M4 5a2 2 0 0 1 2-2h13v16H6a2 2 0 0 0-2 2z"/><path d="M4 21V5"/>',
 };
 const icon = (n) => h("span", { html: `<svg viewBox="0 0 24 24">${ICONS[n]}</svg>` }).firstChild;
+
+const THEME_KEY = "ub-theme";
+const getTheme = () => { try { return localStorage.getItem(THEME_KEY) || "auto"; } catch (e) { return "auto"; } };
+function setTheme(t) {
+  try { localStorage.setItem(THEME_KEY, t); } catch (e) { /* privater Modus */ }
+  if (t === "auto") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = t;
+  renderFoot();
+}
+if (getTheme() !== "auto") document.documentElement.dataset.theme = getTheme();
+function renderFoot() {
+  const t = getTheme(), foot = $("#side-foot");
+  if (!foot) return;
+  foot.replaceChildren(
+    h("div", { class: "mode" }, h("span", { class: "dot" }), S.status?.mode === "rescue" ? "Rescue-System (USB-Boot)" : "Docker-Modus"),
+    h("div", { class: "theme", role: "group", "aria-label": "Erscheinungsbild" },
+      [["auto", "auto", "Automatisch"], ["light", "sun", "Hell"], ["dark", "moon", "Dunkel"]].map(([v, ic, label]) =>
+        h("button", { class: t === v ? "on" : "", title: label, "aria-label": label, onclick: () => setTheme(v) }, icon(ic)))));
+}
 
 const S = { status: null, config: null, route: "dashboard", job: null, logNext: 0, logLines: [], jobOpen: false, dismissed: null, sel: null };
 
@@ -80,7 +106,7 @@ function renderNav() {
   }
   if (S.status) {
     $("#brand-host").textContent = S.status.hostname + (S.status.unraid_version ? " · Unraid " + S.status.unraid_version : "");
-    $("#side-foot").textContent = S.status.mode === "rescue" ? "Rescue-System (USB-Boot)" : "Docker-Modus";
+    renderFoot();
   }
 }
 function go(r) { S.route = r; location.hash = r; render(); }
@@ -125,7 +151,7 @@ function renderJob() {
       running ? h("div", { class: "spin" }) : null,
       h("b", {}, j.title), h("span", { class: "pill " + pill }, label),
       h("span", { class: "muted" }, j.step || ""),
-      h("div", { class: "bar" }, h("i", { style: `width:${j.progress}%` })),
+      h("div", { class: "bar" + (running ? " run" : "") }, h("i", { style: `width:${j.progress}%` })),
       h("span", { class: "mono" }, Math.round(j.progress) + "%"),
       h("button", { class: "btn sm", onclick: () => { S.jobOpen = !S.jobOpen; renderJob(); } }, S.jobOpen ? "Log ausblenden" : "Log"),
       running ? h("button", { class: "btn sm danger", onclick: guard(() => api("POST", "job/cancel")) }, "Abbrechen")
@@ -169,8 +195,8 @@ function pickFolder(start, onPick) {
 }
 
 /* ---------------------------------------------------------------- pages */
-const stat = (title, value, sub, extra) =>
-  h("div", { class: "card stat" }, h("h3", {}, title), h("div", { class: "v" }, value), h("div", { class: "s" }, sub), extra);
+const stat = (title, value, sub, extra, ic) =>
+  h("div", { class: "card stat" }, ic ? h("div", { class: "ico" }, icon(ic)) : null, h("h3", {}, title), h("div", { class: "v" }, value), h("div", { class: "s" }, sub), extra);
 
 async function startBackup(ids) {
   await api("POST", "backup/start", ids ? { items: ids } : {});
@@ -190,15 +216,25 @@ const PAGES = {
     else if (!d.writable) warns.push(["warn", `Das Backup-Ziel ${d.path} ist nicht beschreibbar (nur Wiederherstellung möglich).`]);
     if (!st.tools.zstd) warns.push(["warn", "zstd ist nicht installiert – es wird gzip verwendet (langsamer, größer)."]);
     if (st.mode !== "rescue" && !st.tools.docker) warns.push(["info", "Docker-Socket nicht eingebunden – Container können nicht automatisch gestoppt werden."]);
+    const ageH = lb ? (Date.now() - new Date(lb.created)) / 36e5 : null;
+    const level = !d.exists || d.error ? "bad" : !lb ? "warn" : ageH > 72 ? "warn" : "ok";
+    const heroTxt = {
+      bad: ["Backup-Ziel nicht erreichbar", "Prüfe die Einstellungen, bevor du sicherst."],
+      warn: [lb ? "Das letzte Backup ist älter als 3 Tage" : "Noch kein Backup vorhanden", lb ? `Zuletzt gesichert ${fmtAgo(lb.created)}.` : "Sichere jetzt dein erstes komplettes Backup."],
+      ok: ["Alles gesichert", `Letztes Backup ${fmtAgo(lb && lb.created)} · ${st.backups} Backup${st.backups === 1 ? "" : "s"} auf ${d.share || d.path}`],
+    }[level];
+    const hero = h("div", { class: "card hero" },
+      h("div", { class: "badge " + (level === "ok" ? "" : level) }, icon(level === "ok" ? "shield" : "alert")),
+      h("div", { class: "txt" }, h("h1", {}, heroTxt[0]), h("p", { class: "muted" }, heroTxt[1] + `  ·  Server „${st.hostname}“`)),
+      h("div", { class: "act" }, h("button", { class: "btn primary", disabled: !d.writable || !!d.error, onclick: guard(() => startBackup()) }, icon("save"), "Jetzt sichern")));
     return h("div", {},
-      h("div", { class: "head" }, h("div", {}, h("h1", {}, "Übersicht"), h("p", {}, `Server „${st.hostname}“`)),
-        h("button", { class: "btn primary", disabled: !d.writable, onclick: guard(() => startBackup()) }, icon("save"), "Jetzt sichern")),
+      hero,
       warns.map(([c, m]) => h("div", { class: "notice " + c }, m)),
       h("div", { class: "grid g4" },
-        stat("Letztes Backup", lb ? fmtAgo(lb.created) : "Noch keins", lb ? `${fmtDate(lb.created)} · ${fmtBytes(lb.size)}` : "Erstelle jetzt dein erstes Backup"),
-        stat("Gespeicherte Backups", String(st.backups), d.share ? `auf ${d.share}` : "im Ziel " + d.path),
-        stat("Speicherplatz im Ziel", fmtBytes(d.free) + " frei", `von ${fmtBytes(d.total)}`, h("div", { class: "bar" }, h("i", { style: `width:${used}%` }))),
-        stat("Zeitplan", st.schedule_enabled && st.next_run ? fmtDate(st.next_run) : "Aus", st.schedule_enabled ? "nächster Lauf" : "Automatische Backups sind deaktiviert")),
+        stat("Letztes Backup", lb ? fmtAgo(lb.created) : "Noch keins", lb ? `${fmtDate(lb.created)} · ${fmtBytes(lb.size)}` : "Erstelle jetzt dein erstes Backup", null, "clock"),
+        stat("Gespeicherte Backups", String(st.backups), d.share ? `auf ${d.share}` : "im Ziel " + d.path, null, "stack"),
+        stat("Speicherplatz im Ziel", fmtBytes(d.free) + " frei", `von ${fmtBytes(d.total)}`, h("div", { class: "bar" }, h("i", { style: `width:${used}%` })), "hdd"),
+        stat("Zeitplan", st.schedule_enabled && st.next_run ? fmtDate(st.next_run) : "Aus", st.schedule_enabled ? "nächster Lauf" : "Automatische Backups sind deaktiviert", null, "gear")),
       h("h3", { style: "margin-top:28px" }, "Was auf diesem Server läuft"),
       h("div", { class: "grid g2" },
         h("div", { class: "card" }, h("h2", {}, `Docker-Container (${inv.containers.length || inv.templates.length})`),
