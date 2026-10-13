@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>unraid-backup</Name>
+  <Repository>unraid-backup:latest</Repository>
+  <Registry/>
+  <Network>bridge</Network>
+  <Privileged>false</Privileged>
+  <Support/>
+  <Overview>Komplett-Backup und Wiederherstellung für Unraid: Stick-Konfiguration, Appdata, VMs, Plugins. Moderne Web-GUI.</Overview>
+  <Category>Backup: Tools:</Category>
+  <WebUI>http://[IP]:[PORT:8787]/</WebUI>
+  <Icon>https://raw.githubusercontent.com/selfhosters/unRAID-CA-templates/master/templates/img/backup.png</Icon>
+  <Config Name="WebUI-Port" Target="8787" Default="8787" Mode="tcp" Description="" Type="Port" Display="always" Required="true">8787</Config>
+  <Config Name="Unraid-Stick" Target="/boot" Default="/boot" Mode="rw" Description="Unraid-Stick" Type="Path" Display="always" Required="true">/boot</Config>
+  <Config Name="Shares" Target="/mnt/user" Default="/mnt/user" Mode="rw" Description="Alle Shares (appdata, system, domains, Backup-Ziel)" Type="Path" Display="always" Required="true">/mnt/user</Config>
+  <Config Name="Einstellungen" Target="/config" Default="/mnt/user/appdata/unraid-backup" Mode="rw" Description="" Type="Path" Display="always" Required="true">/mnt/user/appdata/unraid-backup</Config>
+  <Config Name="Backup-Ziel" Target="/backups" Default="/mnt/user/backups" Mode="rw" Description="Standard-Ziel; in der GUI änderbar" Type="Path" Display="always" Required="true">/mnt/user/backups</Config>
+  <Config Name="Docker-Socket" Target="/var/run/docker.sock" Default="/var/run/docker.sock" Mode="rw" Description="Container stoppen/starten" Type="Path" Display="advanced" Required="false">/var/run/docker.sock</Config>
+  <Config Name="libvirt" Target="/var/run/libvirt" Default="/var/run/libvirt" Mode="rw" Description="VM-Inventar" Type="Path" Display="advanced" Required="false">/var/run/libvirt</Config>
+  <Config Name="Passwort" Target="UB_PASSWORD" Default="" Mode="" Description="Optionales Passwort für die GUI" Type="Variable" Display="advanced" Required="false"/>
+</Container>

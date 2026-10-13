@@ -1,0 +1,18 @@
+# Aus dem Projekt-Hauptordner:  docker compose -f docker/docker-compose.yml up -d --build
+services:
+  unraid-backup:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: unraid-backup
+    restart: unless-stopped
+    ports: ["8787:8787"]
+    environment:
+      UB_PASSWORD: ""              # optional: Passwort für die Oberfläche setzen (Benutzername egal)
+    volumes:
+      - /boot:/boot                                  # Unraid-Stick (zum Sichern; für Restore rw nötig)
+      - /mnt/user:/mnt/user                          # Shares: appdata, system, domains, Backup-Ziel
+      - /mnt/user/appdata/unraid-backup:/config      # Einstellungen dieses Programms
+      - /mnt/user/backups:/backups                   # Standard-Backup-Ziel (anpassbar in der GUI)
+      - /var/run/docker.sock:/var/run/docker.sock    # Container stoppen/starten, Inventar
+      - /var/run/libvirt:/var/run/libvirt            # VM-Inventar & XML-Export

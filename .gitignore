@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+rescue/out/
+.DS_Store

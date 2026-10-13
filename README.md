@@ -1,0 +1,92 @@
+# Unraid Backup
+
+Komplett-Backup und Wiederherstellung für Unraid mit moderner Web-GUI – auch als bootbares Rescue-System für Ventoy/USB.
+
+## Was wird gesichert?
+
+| Quelle | Inhalt | Standard |
+|---|---|---|
+| **Unraid-Stick** (`/boot`) | `config/` (Array-Zuordnung, Shares, Benutzer, Netzwerk, **Lizenzschlüssel**, **Plugins**, **Docker-Templates**), `extra/`, `syslinux/` | an |
+| **Appdata** | Einstellungen/Datenbanken aller Container | an |
+| **libvirt.img** | alle VM-Definitionen + NVRAM | an |
+| **docker.img** | Docker-Image (meist unnötig, Templates genügen) | aus |
+| **domains** | VM-Festplatten (groß!) | aus |
+| Eigene Ordner | beliebig, in den Einstellungen | – |
+
+Dazu ein **Inventar** (Container, VMs, Plugins) und die VM-XMLs als Klartext im `manifest.json`.
+Archive sind normale `tar.zst`-Dateien mit SHA-256-Prüfsumme – man kommt auch ohne dieses Programm
+heran (siehe `RESTORE.txt` im Backup-Ordner).
+
+## Zwei Betriebsarten
+
+### 1. Docker-Container auf dem laufenden Unraid (tägliche Backups, Zeitplan)
+
+Per SSH/Terminal auf dem Unraid-Server:
+
+```bash
+# Projektordner z. B. nach /mnt/user/appdata/unraid-backup-src kopieren, dann:
+cd /mnt/user/appdata/unraid-backup-src
+docker build -f docker/Dockerfile -t unraid-backup .
+cp docker/unraid-template.xml /boot/config/plugins/dockerMan/templates-user/my-unraid-backup.xml
+```
+
+Danach im Unraid-Tab *Docker* → *Add Container* → Template **unraid-backup** wählen → Apply.
+GUI: `http://<unraid-ip>:8787`. Backup-Ziel standardmäßig `/mnt/user/backups` (besser: ein
+Share auf anderen Platten oder per Unassigned Devices/SMB auf ein externes Gerät).
+
+Alternativ: `docker compose -f docker/docker-compose.yml up -d --build`.
+
+Sicherheit: Mit `UB_PASSWORD` lässt sich ein Passwort setzen. Der Container hat Root-Zugriff auf
+Stick und Shares – nicht ins Internet stellen.
+
+### 2. Rescue-System (Neuinstallation, bootbar über Ventoy/USB)
+
+**Variante A – eigenes ISO (empfohlen):** Auf einem Rechner mit Docker:
+
+```bash
+sh rescue/build-iso.sh        # erzeugt rescue/out/*.iso (Alpine Linux + diese App)
+```
+
+ISO einfach auf den Ventoy-Stick kopieren, davon booten (BIOS und UEFI). Auf dem Bildschirm
+erscheint die URL (`http://<ip>:8787`). Dasselbe ISO lässt sich mit `dd`/Balena Etcher auch
+direkt auf einen eigenen Stick schreiben.
+
+**Variante B – ohne ISO-Bau:** Den Ordner `app/` auf die Daten-Partition des Ventoy-Sticks legen,
+ein beliebiges Linux-Live-ISO mit Python 3 (z. B. *SystemRescue*) daneben legen, davon booten und:
+
+```bash
+sh /pfad/zum/ventoy-stick/app/run-rescue.sh
+```
+
+## Wiederherstellung nach Neuinstallation
+
+1. Frischen Unraid-Stick mit dem offiziellen USB Creator erstellen.
+2. Vom Rescue-Stick booten, im Browser öffnen.
+3. **Laufwerke**: Backup-Medium und neuen Unraid-Stick (Label `UNRAID`) einbinden.
+4. **Einstellungen**: Backup-Ziel auf das eingebundene Medium setzen (`/mnt/ub/<name>`).
+5. **Wiederherstellen**: Backup wählen → „Unraid-Stick“ → Ziel = eingebundener Stick, *Nur Konfiguration*.
+6. Mit dem neuen Stick Unraid starten, Array starten.
+7. Appdata/VMs zurückspielen (Container-Modus von hier aus) und Container über
+   *Apps → Previous Apps* neu installieren.
+
+Wichtig:
+- **Lizenz** ist an die GUID des Sticks gebunden → bei neuem Stick Lizenzübertragung im Unraid-Konto.
+- **Nie direkt auf Array-Disks schreiben** (Parität!). Im Rescue-System nur auf Stick, Cache-Pools
+  und Backup-Laufwerke. Array-Daten erst nach Array-Start aus Unraid heraus zurückspielen.
+- Beim Wiederherstellen des Sticks wird eine vorhandene `config` vorher nach `config.pre-restore-*` kopiert.
+
+## Entwicklung / Test
+
+```bash
+python3 tests/test_engine.py                       # Ende-zu-Ende-Test mit Fake-Unraid-Baum
+UB_BOOT=… UB_APPDATA=… UB_DEST=… python3 app/server.py   # GUI lokal ausprobieren
+```
+
+Nur Python-Standardbibliothek, Frontend ohne externe Abhängigkeiten (läuft offline im Rescue-System).
+
+## Bekannte Grenzen
+
+- Vollbackups als Archive (keine Inkremente/Deduplizierung). Für sehr große Appdata ist das teuer –
+  ein Rsync-/Restic-Backend wäre der nächste Ausbau.
+- `docker.img` und VM-Disks sind nur konsistent, wenn Docker/VMs ruhen (Option „VMs herunterfahren“).
+- Zeitplan läuft nur, solange der Container läuft; Benachrichtigungen (Mail/Webhook) fehlen noch.

@@ -1,0 +1,753 @@
+"""Backup-/Restore-Engine für Unraid. Nur Python-Standardbibliothek."""
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+
+CHUNK = 1 << 20
+TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{6}$")
+APP_DIR = "unraid-backup"
+
+
+class Cancelled(Exception):
+    pass
+
+
+class Busy(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------
+# Umgebung / Pfade
+# --------------------------------------------------------------------------
+def env(name, default):
+    return os.environ.get(name, default)
+
+
+BOOT = env("UB_BOOT", "/boot")
+APPDATA = env("UB_APPDATA", "/mnt/user/appdata")
+SYSTEM = env("UB_SYSTEM", "/mnt/user/system")
+DOMAINS = env("UB_DOMAINS", "/mnt/user/domains")
+
+
+def default_items():
+    return [
+        {"id": "flash", "label": "Unraid-Stick (Konfiguration, Lizenz, Plugins, Docker-Templates)",
+         "path": BOOT, "enabled": True, "sparse": False, "builtin": True,
+         "exclude": ["./bz*", "./previous", "./logs", "./System Volume Information"],
+         "hint": "Das Wichtigste. Klein und schnell. Enthält /config mit allem, was Unraid ausmacht."},
+        {"id": "appdata", "label": "Appdata (Docker-Container-Daten)",
+         "path": APPDATA, "enabled": True, "sparse": False, "builtin": True, "exclude": [],
+         "hint": "Einstellungen und Datenbanken aller Container."},
+        {"id": "libvirt", "label": "VM-Definitionen (libvirt.img)",
+         "path": os.path.join(SYSTEM, "libvirt"), "enabled": True, "sparse": True, "builtin": True,
+         "exclude": [], "hint": "Enthält alle VM-XMLs und NVRAM. Klein."},
+        {"id": "dockerimg", "label": "Docker-Image (docker.img)",
+         "path": os.path.join(SYSTEM, "docker"), "enabled": False, "sparse": True, "builtin": True,
+         "exclude": [], "hint": "Meist unnötig: Container lassen sich aus den Templates neu erzeugen."},
+        {"id": "domains", "label": "VM-Festplatten (domains)",
+         "path": DOMAINS, "enabled": False, "sparse": True, "builtin": True, "exclude": [],
+         "hint": "Kann sehr groß sein. VMs sollten dafür heruntergefahren sein."},
+    ]
+
+
+def default_config():
+    return {
+        "destination": env("UB_DEST", "/backups"),
+        "compression": "zstd",       # zstd | gzip | none
+        "retention": 7,
+        "stop_containers": True,
+        "stop_vms": False,
+        "items": default_items(),
+        "schedule": {"enabled": False, "time": "03:00", "days": [0, 1, 2, 3, 4, 5, 6]},
+    }
+
+
+def which(name):
+    return shutil.which(name)
+
+
+def tar_is_gnu():
+    try:
+        out = subprocess.run(["tar", "--version"], capture_output=True, text=True).stdout
+        return "GNU" in out
+    except OSError:
+        return False
+
+
+TAR_GNU = tar_is_gnu()
+
+
+def compressor(kind):
+    """-> (cmd_compress | None, extension)"""
+    if kind == "zstd" and which("zstd"):
+        return ["zstd", "-T0", "-3", "-q"], ".tar.zst"
+    if kind in ("zstd", "gzip"):
+        if which("pigz"):
+            return ["pigz", "-c"], ".tar.gz"
+        return ["gzip", "-c"], ".tar.gz"
+    return None, ".tar"
+
+
+def decompressor(filename):
+    if filename.endswith(".zst"):
+        return ["zstd", "-dc"]
+    if filename.endswith(".gz"):
+        return ["pigz", "-dc"] if which("pigz") else ["gzip", "-dc"]
+    return None
+
+
+def hostname():
+    try:
+        with open(os.path.join(BOOT, "config", "ident.cfg")) as f:
+            m = re.search(r'^NAME="?([^"\n]+)"?', f.read(), re.M)
+            if m:
+                return m.group(1)
+    except OSError:
+        pass
+    import socket
+    return socket.gethostname()
+
+
+def unraid_version():
+    try:
+        with open(os.path.join(BOOT, "changes.txt")) as f:
+            m = re.search(r"Version\s+([\w.\-]+)", f.readline())
+            return m.group(1) if m else None
+    except OSError:
+        return None
+
+
+def disk_usage(path):
+    p = path
+    while p and not os.path.exists(p):
+        p = os.path.dirname(p)
+    try:
+        u = shutil.disk_usage(p or "/")
+        return {"total": u.total, "free": u.free}
+    except OSError:
+        return {"total": 0, "free": 0}
+
+
+def human(n):
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return ("%.0f %s" if unit == "B" else "%.1f %s") % (n, unit)
+        n /= 1024
+
+
+# --------------------------------------------------------------------------
+# Jobs
+# --------------------------------------------------------------------------
+class Job:
+    def __init__(self, kind, title):
+        self.id = uuid.uuid4().hex[:8]
+        self.kind, self.title = kind, title
+        self.state = "running"
+        self.progress = 0.0
+        self.step = ""
+        self.error = None
+        self.log = []
+        self.started = time.time()
+        self.finished = None
+        self.result = None
+        self._cancel = threading.Event()
+        self._procs = []
+        self._lock = threading.Lock()
+
+    def say(self, msg, level="info"):
+        with self._lock:
+            self.log.append({"t": time.time(), "level": level, "msg": msg})
+            if len(self.log) > 5000:
+                del self.log[:1000]
+
+    def check(self):
+        if self._cancel.is_set():
+            raise Cancelled()
+
+    def track(self, proc):
+        self._procs.append(proc)
+        return proc
+
+    def cancel(self):
+        self._cancel.set()
+        for p in list(self._procs):
+            try:
+                p.terminate()
+            except OSError:
+                pass
+
+    def snapshot(self, since=0):
+        with self._lock:
+            return {
+                "id": self.id, "kind": self.kind, "title": self.title, "state": self.state,
+                "progress": round(self.progress, 1), "step": self.step, "error": self.error,
+                "started": self.started, "finished": self.finished, "result": self.result,
+                "log": self.log[since:], "next": len(self.log),
+            }
+
+
+class JobManager:
+    def __init__(self):
+        self.current = None
+        self._lock = threading.Lock()
+
+    def busy(self):
+        return self.current is not None and self.current.state == "running"
+
+    def start(self, kind, title, fn):
+        with self._lock:
+            if self.busy():
+                raise Busy()
+            job = Job(kind, title)
+            self.current = job
+
+        def runner():
+            try:
+                fn(job)
+                if job.state == "running":
+                    job.state = "done"
+                    job.progress = 100
+            except Cancelled:
+                job.state = "cancelled"
+                job.say("Abgebrochen.", "warn")
+            except Exception as e:  # noqa
+                job.state = "error"
+                job.error = str(e)
+                job.say("FEHLER: %s" % e, "error")
+            finally:
+                job.finished = time.time()
+                for p in job._procs:
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
+
+        threading.Thread(target=runner, daemon=True).start()
+        return job
+
+
+# --------------------------------------------------------------------------
+# Größen-Cache (du kann auf großen Appdata-Shares dauern)
+# --------------------------------------------------------------------------
+class SizeCache:
+    def __init__(self):
+        self.sizes = {}
+        self._running = set()
+
+    def get(self, key, path):
+        e = self.sizes.get(key)
+        if (not e or e[0] != path or time.time() - e[2] > 900) and key not in self._running:
+            self._running.add(key)
+            threading.Thread(target=self._scan, args=(key, path), daemon=True).start()
+        return e[1] if e and e[0] == path else None
+
+    def measure(self, key, path):
+        e = self.sizes.get(key)
+        if e and e[0] == path and time.time() - e[2] < 900:
+            return e[1]
+        self._scan(key, path)
+        return self.sizes[key][1] if key in self.sizes else 0
+
+    def _scan(self, key, path):
+        total = 0
+        try:
+            for root, dirs, files in os.walk(path, followlinks=False):
+                for f in files:
+                    try:
+                        st = os.lstat(os.path.join(root, f))
+                        total += st.st_blocks * 512 if hasattr(st, "st_blocks") else st.st_size
+                    except OSError:
+                        pass
+            self.sizes[key] = (path, total, time.time())
+        finally:
+            self._running.discard(key)
+
+
+SIZES = SizeCache()
+
+
+# --------------------------------------------------------------------------
+# Inventar (was lief auf dem Server?)
+# --------------------------------------------------------------------------
+def _run(cmd, timeout=20):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, ""
+
+
+def inventory():
+    inv = {"containers": [], "vms": [], "plugins": [], "templates": [], "shares": []}
+    cfg = os.path.join(BOOT, "config")
+
+    def names(d, ext):
+        try:
+            return sorted(f[:-len(ext)] for f in os.listdir(d) if f.endswith(ext))
+        except OSError:
+            return []
+
+    inv["plugins"] = names(os.path.join(cfg, "plugins"), ".plg")
+    inv["templates"] = names(os.path.join(cfg, "plugins", "dockerMan", "templates-user"), ".xml")
+    inv["shares"] = names(os.path.join(cfg, "shares"), ".cfg")
+    if which("docker"):
+        rc, out = _run(["docker", "ps", "-a", "--format", "{{.Names}}\t{{.Image}}\t{{.State}}"])
+        if rc == 0:
+            for line in out.splitlines():
+                p = line.split("\t")
+                if len(p) == 3:
+                    inv["containers"].append({"name": p[0], "image": p[1], "state": p[2]})
+    if which("virsh"):
+        rc, out = _run(["virsh", "-q", "list", "--all"])
+        if rc == 0:
+            for line in out.splitlines():
+                p = line.split(None, 2)
+                if len(p) == 3:
+                    inv["vms"].append({"name": p[1], "state": p[2].strip()})
+    return inv
+
+
+# --------------------------------------------------------------------------
+# Container/VM-Steuerung während des Backups
+# --------------------------------------------------------------------------
+def _self_container_ids():
+    # Im Docker-Container entspricht der Hostname der (gekürzten) Container-ID.
+    import socket
+    return {socket.gethostname()}
+
+
+def stop_containers(job):
+    if not which("docker"):
+        job.say("docker nicht verfügbar – Container werden nicht gestoppt.", "warn")
+        return []
+    rc, out = _run(["docker", "ps", "--format", "{{.ID}}\t{{.Names}}"])
+    mine = _self_container_ids()
+    targets = []
+    for line in out.splitlines():
+        cid, _, name = line.partition("\t")
+        if cid in mine or any(cid.startswith(m) or m.startswith(cid) for m in mine):
+            continue
+        targets.append((cid, name))
+    for cid, name in targets:
+        job.check()
+        job.say("Stoppe Container %s …" % name)
+        _run(["docker", "stop", "-t", "60", cid], timeout=120)
+    return targets
+
+
+def start_containers(job, targets):
+    for cid, name in targets:
+        job.say("Starte Container %s …" % name)
+        _run(["docker", "start", cid], timeout=60)
+
+
+def stop_vms(job):
+    if not which("virsh"):
+        return []
+    rc, out = _run(["virsh", "-q", "list", "--name"])
+    vms = [v for v in out.split("\n") if v.strip()]
+    for v in vms:
+        job.say("Fahre VM %s herunter …" % v)
+        _run(["virsh", "shutdown", v])
+    deadline = time.time() + 180
+    while vms and time.time() < deadline:
+        job.check()
+        rc, out = _run(["virsh", "-q", "list", "--name"])
+        if not [v for v in out.split("\n") if v.strip() in vms]:
+            break
+        time.sleep(3)
+    return vms
+
+
+def start_vms(job, vms):
+    for v in vms:
+        job.say("Starte VM %s …" % v)
+        _run(["virsh", "start", v])
+
+
+# --------------------------------------------------------------------------
+# Archiv schreiben / lesen
+# --------------------------------------------------------------------------
+def _errors(errf, job, limit=15):
+    errf.seek(0)
+    lines = errf.read().decode("utf-8", "replace").splitlines()
+    for line in lines[:limit]:
+        job.say(line, "warn")
+    if len(lines) > limit:
+        job.say("… %d weitere Meldungen" % (len(lines) - limit), "warn")
+    return lines
+
+
+def create_archive(job, src, out, excludes, sparse, comp_cmd, total_bytes, on_progress):
+    tar_cmd = ["tar", "-C", src, "--numeric-owner", "-cf", "-"]
+    if TAR_GNU:
+        tar_cmd.insert(1, "--warning=no-file-changed")
+        if sparse:
+            tar_cmd.append("--sparse")
+    tar_cmd += ["--exclude=%s" % e for e in excludes] + ["."]
+    errf = tempfile.TemporaryFile()
+    tar = job.track(subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=errf))
+    raw = [0]
+    comp = None
+    feeder = None
+    if comp_cmd:
+        comp = job.track(subprocess.Popen(comp_cmd, stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE, stderr=errf))
+
+        def feed():
+            try:
+                for chunk in iter(lambda: tar.stdout.read(CHUNK), b""):
+                    raw[0] += len(chunk)
+                    comp.stdin.write(chunk)
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+            finally:
+                try:
+                    comp.stdin.close()
+                except OSError:
+                    pass
+
+        feeder = threading.Thread(target=feed, daemon=True)
+        feeder.start()
+        reader = comp.stdout
+    else:
+        reader = tar.stdout
+
+    h = hashlib.sha256()
+    size = 0
+    last = 0
+    try:
+        with open(out, "wb") as f:
+            for chunk in iter(lambda: reader.read(CHUNK), b""):
+                job.check()
+                f.write(chunk)
+                h.update(chunk)
+                size += len(chunk)
+                if not comp_cmd:
+                    raw[0] = size
+                if time.time() - last > 0.5:
+                    last = time.time()
+                    on_progress(raw[0], total_bytes)
+    finally:
+        if feeder:
+            feeder.join(timeout=5)
+    tar.wait()
+    if comp:
+        comp.wait()
+    lines = _errors(errf, job)
+    if tar.returncode not in (0, 1) or (comp and comp.returncode != 0):
+        raise RuntimeError("Archivierung fehlgeschlagen (tar=%s%s): %s" % (
+            tar.returncode, ", comp=%s" % comp.returncode if comp else "",
+            lines[0] if lines else "unbekannter Fehler"))
+    return {"bytes_stored": size, "bytes_raw": raw[0], "sha256": h.hexdigest()}
+
+
+def extract_archive(job, archive, target, members, flash_mode, on_progress, expected_sha=None):
+    dec_cmd = decompressor(archive)
+    tar_cmd = ["tar", "-xf", "-", "-C", target]
+    if flash_mode:      # FAT32-Stick: keine Besitzer/Rechte
+        tar_cmd += ["--no-same-owner", "--no-same-permissions"]
+    else:
+        tar_cmd += ["-p", "--numeric-owner"]
+    if members:
+        tar_cmd += ["--"] + members
+    errf = tempfile.TemporaryFile()
+    dec = None
+    if dec_cmd:
+        dec = job.track(subprocess.Popen(dec_cmd, stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, stderr=errf))
+        tar = job.track(subprocess.Popen(tar_cmd, stdin=dec.stdout, stderr=errf))
+        dec.stdout.close()
+        sink = dec.stdin
+    else:
+        tar = job.track(subprocess.Popen(tar_cmd, stdin=subprocess.PIPE, stderr=errf))
+        sink = tar.stdin
+    total = os.path.getsize(archive)
+    done = 0
+    h = hashlib.sha256()
+    last = 0
+    try:
+        with open(archive, "rb") as f:
+            for chunk in iter(lambda: f.read(CHUNK), b""):
+                job.check()
+                h.update(chunk)
+                done += len(chunk)
+                sink.write(chunk)
+                if time.time() - last > 0.5:
+                    last = time.time()
+                    on_progress(done, total)
+    except BrokenPipeError:
+        pass
+    finally:
+        try:
+            sink.close()
+        except OSError:
+            pass
+    tar.wait()
+    if dec:
+        dec.wait()
+    lines = _errors(errf, job)
+    if tar.returncode not in (0, 1) or (dec and dec.returncode != 0):
+        raise RuntimeError("Entpacken fehlgeschlagen: %s" % (lines[0] if lines else "unbekannter Fehler"))
+    if expected_sha and h.hexdigest() != expected_sha:
+        raise RuntimeError("Prüfsumme stimmt nicht – das Archiv ist beschädigt!")
+    return True
+
+
+# --------------------------------------------------------------------------
+# Backups auflisten
+# --------------------------------------------------------------------------
+def backup_root(cfg):
+    return os.path.join(cfg["destination"], APP_DIR)
+
+
+def list_backups(cfg):
+    root = backup_root(cfg)
+    out = []
+    if not os.path.isdir(root):
+        return out
+    for host in sorted(os.listdir(root)):
+        hp = os.path.join(root, host)
+        if not os.path.isdir(hp):
+            continue
+        for ts in os.listdir(hp):
+            mp = os.path.join(hp, ts, "manifest.json")
+            if not TS_RE.match(ts) or not os.path.isfile(mp):
+                continue
+            try:
+                with open(mp) as f:
+                    m = json.load(f)
+            except (OSError, ValueError):
+                continue
+            out.append({
+                "name": "%s/%s" % (host, ts), "host": host, "ts": ts,
+                "created": m.get("created"), "unraid_version": m.get("unraid_version"),
+                "items": [{"id": i["id"], "bytes_stored": i.get("bytes_stored", 0)} for i in m.get("items", [])],
+                "size": sum(i.get("bytes_stored", 0) for i in m.get("items", [])),
+            })
+    out.sort(key=lambda b: b["ts"], reverse=True)
+    return out
+
+
+def resolve_backup(cfg, name):
+    """name = 'host/YYYY-MM-DD_HHMMSS' -> absolute Pfad, validiert."""
+    host, _, ts = name.partition("/")
+    if not host or "/" in ts or host in (".", "..") or not TS_RE.match(ts) or "\\" in host:
+        raise ValueError("Ungültiger Backup-Name")
+    p = os.path.join(backup_root(cfg), host, ts)
+    if not os.path.isfile(os.path.join(p, "manifest.json")):
+        raise ValueError("Backup nicht gefunden")
+    return p
+
+
+def load_manifest(cfg, name):
+    with open(os.path.join(resolve_backup(cfg, name), "manifest.json")) as f:
+        return json.load(f)
+
+
+def delete_backup(cfg, name):
+    shutil.rmtree(resolve_backup(cfg, name))
+
+
+def apply_retention(job, cfg):
+    keep = int(cfg.get("retention") or 0)
+    if keep <= 0:
+        return
+    mine = [b for b in list_backups(cfg) if b["host"] == hostname()]
+    for b in mine[keep:]:
+        job.say("Rotation: lösche altes Backup %s" % b["ts"])
+        delete_backup(cfg, b["name"])
+
+
+# --------------------------------------------------------------------------
+# Backup
+# --------------------------------------------------------------------------
+RESTORE_TXT = """UNRAID BACKUP – WIEDERHERSTELLUNG
+==================================
+Erstellt: {created}   Server: {host}   Unraid: {version}
+
+Ohne dieses Programm geht es auch (alle Archive sind normale tar-Dateien):
+
+  Unraid-Stick:   frischen Stick mit Unraid erstellen, dann
+                  tar --zstd -xf flash.tar.zst -C /pfad/zum/stick ./config
+  Appdata:        tar --zstd -xpf appdata.tar.zst -C /mnt/user/appdata
+  (.tar.gz: -z statt --zstd)
+
+Danach: Array starten, Docker/VM-Dienst aktivieren, Container über
+Apps -> "Previous Apps" neu installieren.
+"""
+
+
+def run_backup(job, cfg, item_ids):
+    items = [i for i in cfg["items"] if i["id"] in item_ids]
+    if not items:
+        raise RuntimeError("Keine Quellen ausgewählt.")
+    dest = cfg["destination"]
+    host = hostname()
+    ts = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    final = os.path.join(backup_root(cfg), host, ts)
+    part = final + ".partial"
+    os.makedirs(part, exist_ok=True)
+    comp_cmd, ext = compressor(cfg.get("compression", "zstd"))
+    job.say("Ziel: %s" % final)
+    job.say("Kompression: %s" % (comp_cmd[0] if comp_cmd else "keine"))
+
+    # Sicherheitsprüfung: Ziel darf nicht innerhalb einer Quelle liegen.
+    real_dest = os.path.realpath(dest)
+    for it in items:
+        src = os.path.realpath(it["path"])
+        if real_dest == src or real_dest.startswith(src.rstrip("/") + "/"):
+            raise RuntimeError("Das Ziel liegt innerhalb der Quelle '%s' – das würde sich selbst sichern." % it["id"])
+
+    ids = {i["id"] for i in items}
+    stopped_c, stopped_v = [], []
+    manifest_items = []
+    n = len(items)
+    try:
+        if cfg.get("stop_containers") and ids & {"appdata", "dockerimg"}:
+            job.step = "Container stoppen"
+            stopped_c = stop_containers(job)
+        if cfg.get("stop_vms") and ids & {"domains", "libvirt"}:
+            job.step = "VMs herunterfahren"
+            stopped_v = stop_vms(job)
+
+        for idx, it in enumerate(items):
+            job.check()
+            job.step = it["label"]
+            src = it["path"]
+            if not os.path.isdir(src):
+                job.say("Übersprungen: %s existiert nicht (%s)" % (it["id"], src), "warn")
+                continue
+            job.say("Sichere %s (%s) …" % (it["id"], src))
+            job.say("  ermittle Größe …")
+            total = SIZES.measure(it["id"], src)
+
+            def prog(raw, tot, idx=idx):
+                frac = min(raw / tot, 0.99) if tot else 0.5
+                job.progress = (idx + frac) / n * 100
+
+            out = os.path.join(part, it["id"] + ext)
+            t0 = time.time()
+            res = create_archive(job, src, out, it.get("exclude", []), it.get("sparse", False),
+                                 comp_cmd, total, prog)
+            job.say("  fertig: %s (%.0fs)" % (human(res["bytes_stored"]), time.time() - t0))
+            manifest_items.append({
+                "id": it["id"], "label": it["label"], "source": src, "file": it["id"] + ext,
+                "exclude": it.get("exclude", []), **res,
+            })
+            job.progress = (idx + 1) / n * 100
+
+        if not manifest_items:
+            raise RuntimeError("Nichts gesichert – keine der Quellen existiert.")
+
+        job.step = "Inventar & Manifest"
+        inv = inventory()
+        if which("virsh") and inv["vms"]:
+            xdir = os.path.join(part, "vm-xml")
+            os.makedirs(xdir, exist_ok=True)
+            for vm in inv["vms"]:
+                rc, xml = _run(["virsh", "dumpxml", vm["name"]])
+                if rc == 0:
+                    with open(os.path.join(xdir, vm["name"] + ".xml"), "w") as f:
+                        f.write(xml)
+        created = datetime.datetime.now().isoformat(timespec="seconds")
+        manifest = {"format": 1, "created": created, "host": host,
+                    "unraid_version": unraid_version(), "items": manifest_items, "inventory": inv}
+        with open(os.path.join(part, "manifest.json"), "w") as f:
+            json.dump(manifest, f, indent=2)
+        with open(os.path.join(part, "RESTORE.txt"), "w") as f:
+            f.write(RESTORE_TXT.format(created=created, host=host, version=manifest["unraid_version"] or "?"))
+        os.rename(part, final)
+        job.result = {"name": "%s/%s" % (host, ts),
+                      "bytes": sum(i["bytes_stored"] for i in manifest_items)}
+        job.say("Backup abgeschlossen: %s" % human(job.result["bytes"]))
+        apply_retention(job, cfg)
+    except BaseException:
+        shutil.rmtree(part, ignore_errors=True)
+        raise
+    finally:
+        if stopped_v:
+            start_vms(job, stopped_v)
+        if stopped_c:
+            start_containers(job, stopped_c)
+
+
+# --------------------------------------------------------------------------
+# Restore / Verify
+# --------------------------------------------------------------------------
+def run_restore(job, cfg, name, selections):
+    bdir = resolve_backup(cfg, name)
+    manifest = load_manifest(cfg, name)
+    by_id = {i["id"]: i for i in manifest["items"]}
+    n = len(selections)
+    if not n:
+        raise RuntimeError("Nichts ausgewählt.")
+    for idx, sel in enumerate(selections):
+        job.check()
+        it = by_id.get(sel["id"])
+        if not it:
+            raise RuntimeError("Unbekanntes Element: %s" % sel["id"])
+        target = sel.get("target") or it["source"]
+        if not os.path.isabs(target):
+            raise RuntimeError("Zielpfad muss absolut sein: %s" % target)
+        only = [m for m in sel.get("only", []) if m.strip()]
+        for m in only:
+            if ".." in m.split("/"):
+                raise RuntimeError("Ungültiger Teilpfad")
+        job.step = "Stelle wieder her: %s" % it["label"]
+        job.say("Stelle %s nach %s wieder her%s" % (it["id"], target, " (nur %s)" % ", ".join(only) if only else ""))
+        os.makedirs(target, exist_ok=True)
+        flash = it["id"] == "flash"
+        if flash:
+            cfgdir = os.path.join(target, "config")
+            if os.path.isdir(cfgdir) and os.listdir(cfgdir):
+                bak = cfgdir + ".pre-restore-" + datetime.datetime.now().strftime("%H%M%S")
+                job.say("Bestehende config wird gesichert nach %s" % bak)
+                shutil.copytree(cfgdir, bak)
+
+        def prog(done, total, idx=idx):
+            job.progress = (idx + (done / total if total else 1)) / n * 100
+
+        extract_archive(job, os.path.join(bdir, it["file"]), target, only, flash, prog, it.get("sha256"))
+        job.say("  fertig: %s" % it["id"])
+    job.progress = 100
+    job.say("Wiederherstellung abgeschlossen. Siehe Anleitung für die nächsten Schritte.")
+
+
+def run_verify(job, cfg, name):
+    bdir = resolve_backup(cfg, name)
+    manifest = load_manifest(cfg, name)
+    items = manifest["items"]
+    bad = 0
+    for idx, it in enumerate(items):
+        job.check()
+        job.step = "Prüfe %s" % it["id"]
+        p = os.path.join(bdir, it["file"])
+        if not os.path.isfile(p):
+            job.say("%s: Datei fehlt!" % it["id"], "error")
+            bad += 1
+            continue
+        h = hashlib.sha256()
+        total = os.path.getsize(p)
+        done = 0
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(CHUNK), b""):
+                job.check()
+                h.update(chunk)
+                done += len(chunk)
+                job.progress = (idx + done / max(total, 1)) / len(items) * 100
+        ok = h.hexdigest() == it.get("sha256")
+        job.say("%s: %s" % (it["id"], "OK" if ok else "PRÜFSUMME FALSCH"), "info" if ok else "error")
+        bad += 0 if ok else 1
+    if bad:
+        raise RuntimeError("%d Archiv(e) fehlerhaft." % bad)
+    job.say("Alle Archive sind intakt.")

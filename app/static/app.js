@@ -1,0 +1,423 @@
+"use strict";
+/* Unraid Backup – Frontend (vanilla JS, keine externen Abhängigkeiten, läuft offline) */
+
+const $ = (s, r = document) => r.querySelector(s);
+const h = (tag, props, ...kids) => {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k === "class") el.className = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "html") el.innerHTML = v;       // nur für statische, eigene Strings
+    else if (v === true) el.setAttribute(k, "");
+    else if (v !== false && v != null) el.setAttribute(k, v);
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid.nodeType ? kid : String(kid));
+  return el;
+};
+
+async function api(method, path, body) {
+  const r = await fetch("/api/" + path, {
+    method, headers: { "X-Requested-With": "ub", "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || r.statusText);
+  return data;
+}
+const get = (p) => api("GET", p);
+
+function toast(msg, bad) {
+  const t = h("div", { class: "toast" + (bad ? " bad" : "") }, msg);
+  $("#toasts").append(t);
+  setTimeout(() => t.remove(), 4500);
+}
+const guard = (fn) => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message, true); } };
+
+const fmtBytes = (n) => {
+  if (n == null) return "…";
+  const u = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0; n = +n;
+  while (n >= 1024 && i < 4) { n /= 1024; i++; }
+  return (i ? n.toFixed(1) : n.toFixed(0)) + " " + u[i];
+};
+const fmtDate = (s) => s ? new Date(s).toLocaleString("de-DE", { dateStyle: "medium", timeStyle: "short" }) : "–";
+const fmtAgo = (s) => {
+  const m = (Date.now() - new Date(s)) / 60000;
+  if (m < 1) return "gerade eben";
+  if (m < 60) return `vor ${Math.round(m)} Min.`;
+  if (m < 1440) return `vor ${Math.round(m / 60)} Std.`;
+  return `vor ${Math.round(m / 1440)} Tagen`;
+};
+
+const ICONS = {
+  home: '<path d="M3 11l9-8 9 8v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
+  save: '<path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>',
+  restore: '<path d="M12 21V9m0 0l-4 4m4-4l4 4M4 7V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v2"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+  disk: '<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="15" r="1"/><path d="M12 15h6"/>',
+  book: '<path d="M4 5a2 2 0 0 1 2-2h13v16H6a2 2 0 0 0-2 2z"/><path d="M4 21V5"/>',
+};
+const icon = (n) => h("span", { html: `<svg viewBox="0 0 24 24">${ICONS[n]}</svg>` }).firstChild;
+
+const S = { status: null, config: null, route: "dashboard", job: null, logNext: 0, logLines: [], jobOpen: false, dismissed: null, sel: null };
+
+const ROUTES = [
+  ["dashboard", "Übersicht", "home"],
+  ["backup", "Sichern", "save"],
+  ["restore", "Wiederherstellen", "restore"],
+  ["settings", "Einstellungen", "gear"],
+  ["disks", "Laufwerke", "disk", "rescue"],
+  ["guide", "Anleitung", "book"],
+];
+
+/* ---------------------------------------------------------------- shell */
+function renderNav() {
+  const nav = $("#nav");
+  nav.replaceChildren();
+  for (const [id, label, ic, only] of ROUTES) {
+    if (only && S.status?.mode !== only) continue;
+    nav.append(h("a", { class: S.route === id ? "on" : "", onclick: () => go(id) }, icon(ic), h("span", {}, label)));
+  }
+  if (S.status) {
+    $("#brand-host").textContent = S.status.hostname + (S.status.unraid_version ? " · Unraid " + S.status.unraid_version : "");
+    $("#side-foot").textContent = S.status.mode === "rescue" ? "Rescue-System (USB-Boot)" : "Docker-Modus";
+  }
+}
+function go(r) { S.route = r; location.hash = r; render(); }
+async function render() {
+  renderNav();
+  const view = $("#view");
+  const page = PAGES[S.route] || PAGES.dashboard;
+  try { view.replaceChildren(await page()); } catch (e) { view.replaceChildren(h("div", { class: "notice bad" }, e.message)); }
+}
+
+/* ---------------------------------------------------------------- job bar */
+async function pollJob() {
+  try {
+    const j = await get("job?since=" + S.logNext);
+    const prevState = S.job?.state, prevId = S.job?.id;
+    if (j.state === "idle") { S.job = null; }
+    else {
+      if (j.id !== prevId) { S.logLines = []; S.logNext = 0; }
+      S.logLines.push(...j.log); S.logNext = j.next;
+      S.job = j;
+    }
+    if (prevState === "running" && S.job && S.job.state !== "running") {
+      toast(S.job.state === "done" ? "Fertig ✔" : S.job.state === "cancelled" ? "Abgebrochen" : "Fehler: " + S.job.error, S.job.state === "error");
+      S.status = await get("status");
+      if (["dashboard", "restore", "backup"].includes(S.route)) render();
+    }
+    renderJob();
+  } catch (e) { /* Server kurz weg */ }
+}
+function renderJob() {
+  const bar = $("#jobbar");
+  const j = S.job;
+  if (!j || (j.state !== "running" && S.dismissed === j.id)) { bar.classList.add("hidden"); return; }
+  bar.classList.remove("hidden");
+  const running = j.state === "running";
+  const pill = { running: "", done: "ok", error: "bad", cancelled: "warn" }[j.state];
+  const label = { running: "läuft", done: "fertig", error: "Fehler", cancelled: "abgebrochen" }[j.state];
+  const log = h("div", { class: "log" }, S.logLines.map((l) =>
+    h("div", { class: l.level }, h("span", { class: "t" }, new Date(l.t * 1000).toLocaleTimeString("de-DE")), l.msg)));
+  bar.replaceChildren(
+    h("div", { class: "top" },
+      running ? h("div", { class: "spin" }) : null,
+      h("b", {}, j.title), h("span", { class: "pill " + pill }, label),
+      h("span", { class: "muted" }, j.step || ""),
+      h("div", { class: "bar" }, h("i", { style: `width:${j.progress}%` })),
+      h("span", { class: "mono" }, Math.round(j.progress) + "%"),
+      h("button", { class: "btn sm", onclick: () => { S.jobOpen = !S.jobOpen; renderJob(); } }, S.jobOpen ? "Log ausblenden" : "Log"),
+      running ? h("button", { class: "btn sm danger", onclick: guard(() => api("POST", "job/cancel")) }, "Abbrechen")
+              : h("button", { class: "btn sm", onclick: () => { S.dismissed = j.id; renderJob(); } }, "Schließen")),
+    S.jobOpen ? log : null);
+  if (S.jobOpen) log.scrollTop = log.scrollHeight;
+}
+
+/* ---------------------------------------------------------------- modal */
+function modal(build) {
+  const root = $("#modal-root");
+  const close = () => root.replaceChildren();
+  const box = h("div", { class: "modal" });
+  build(box, close);
+  root.replaceChildren(h("div", { class: "back", onclick: (e) => { if (e.target.classList.contains("back")) close(); } }, box));
+  return close;
+}
+function pickFolder(start, onPick) {
+  modal((box, close) => {
+    const list = h("div", { class: "pathlist" });
+    const cur = h("code", {});
+    const load = guard(async (p) => {
+      const d = await get("fs?path=" + encodeURIComponent(p));
+      cur.textContent = d.path;
+      list.replaceChildren(
+        d.path !== "/" ? h("div", { onclick: () => load(d.parent) }, "↩ ..") : null,
+        d.dirs.map((n) => h("div", { onclick: () => load((d.path === "/" ? "" : d.path) + "/" + n) }, "📁 " + n)));
+      cur.dataset.path = d.path;
+    });
+    load(start || "/");
+    box.append(h("h2", {}, "Ordner wählen"), cur, list,
+      h("div", { class: "row" },
+        h("button", { class: "btn", onclick: guard(async () => {
+          const n = prompt("Name des neuen Ordners"); if (!n) return;
+          await api("POST", "mkdir", { path: cur.dataset.path.replace(/\/$/, "") + "/" + n }); load(cur.dataset.path + "/" + n);
+        }) }, "Neuer Ordner"),
+        h("span", { class: "spacer" }),
+        h("button", { class: "btn", onclick: close }, "Abbrechen"),
+        h("button", { class: "btn primary", onclick: () => { onPick(cur.dataset.path); close(); } }, "Diesen Ordner nutzen")));
+  });
+}
+
+/* ---------------------------------------------------------------- pages */
+const stat = (title, value, sub, extra) =>
+  h("div", { class: "card stat" }, h("h3", {}, title), h("div", { class: "v" }, value), h("div", { class: "s" }, sub), extra);
+
+async function startBackup(ids) {
+  await api("POST", "backup/start", ids ? { items: ids } : {});
+  S.dismissed = null; S.jobOpen = true; S.logNext = 0; S.logLines = [];
+  await pollJob();
+}
+
+const PAGES = {
+  async dashboard() {
+    const [st, inv] = await Promise.all([get("status"), get("inventory")]);
+    S.status = st; renderNav();
+    const d = st.destination, used = d.total ? (1 - d.free / d.total) * 100 : 0;
+    const lb = st.last_backup;
+    const warns = [];
+    if (!d.exists) warns.push(["bad", `Das Backup-Ziel ${d.path} existiert nicht. Bitte unter „Einstellungen“ festlegen${st.mode === "rescue" ? " bzw. unter „Laufwerke“ einbinden" : ""}.`]);
+    else if (!d.writable) warns.push(["warn", `Das Backup-Ziel ${d.path} ist nicht beschreibbar (nur Wiederherstellung möglich).`]);
+    if (!st.tools.zstd) warns.push(["warn", "zstd ist nicht installiert – es wird gzip verwendet (langsamer, größer)."]);
+    if (st.mode !== "rescue" && !st.tools.docker) warns.push(["info", "Docker-Socket nicht eingebunden – Container können nicht automatisch gestoppt werden."]);
+    return h("div", {},
+      h("div", { class: "head" }, h("div", {}, h("h1", {}, "Übersicht"), h("p", {}, `Server „${st.hostname}“`)),
+        h("button", { class: "btn primary", disabled: !d.writable, onclick: guard(() => startBackup()) }, icon("save"), "Jetzt sichern")),
+      warns.map(([c, m]) => h("div", { class: "notice " + c }, m)),
+      h("div", { class: "grid g4" },
+        stat("Letztes Backup", lb ? fmtAgo(lb.created) : "Noch keins", lb ? `${fmtDate(lb.created)} · ${fmtBytes(lb.size)}` : "Erstelle jetzt dein erstes Backup"),
+        stat("Gespeicherte Backups", String(st.backups), "im Ziel " + d.path),
+        stat("Speicherplatz im Ziel", fmtBytes(d.free) + " frei", `von ${fmtBytes(d.total)}`, h("div", { class: "bar" }, h("i", { style: `width:${used}%` }))),
+        stat("Zeitplan", st.schedule_enabled && st.next_run ? fmtDate(st.next_run) : "Aus", st.schedule_enabled ? "nächster Lauf" : "Automatische Backups sind deaktiviert")),
+      h("h3", { style: "margin-top:28px" }, "Was auf diesem Server läuft"),
+      h("div", { class: "grid g2" },
+        h("div", { class: "card" }, h("h2", {}, `Docker-Container (${inv.containers.length || inv.templates.length})`),
+          h("div", { class: "chips" }, (inv.containers.length ? inv.containers.map((c) => c.name) : inv.templates).map((n) => h("span", { class: "chip" }, n)),
+            !inv.containers.length && !inv.templates.length ? h("span", { class: "muted" }, "nichts gefunden") : null)),
+        h("div", { class: "card" }, h("h2", {}, `Plugins (${inv.plugins.length})`),
+          h("div", { class: "chips" }, inv.plugins.map((n) => h("span", { class: "chip" }, n)), inv.plugins.length ? null : h("span", { class: "muted" }, "nichts gefunden"))),
+        h("div", { class: "card" }, h("h2", {}, `Virtuelle Maschinen (${inv.vms.length})`),
+          h("div", { class: "chips" }, inv.vms.map((v) => h("span", { class: "chip" }, v.name)),
+            inv.vms.length ? null : h("span", { class: "muted" }, st.tools.virsh ? "keine VMs" : "libvirt nicht verfügbar – VM-Liste erst im Unraid-Betrieb")))));
+  },
+
+  async backup() {
+    const items = await get("items");
+    const sel = new Set(items.filter((i) => i.enabled && i.exists).map((i) => i.id));
+    const btn = h("button", { class: "btn primary", onclick: guard(() => startBackup([...sel])) }, icon("save"), "Backup starten");
+    const upd = () => { btn.disabled = !sel.size; };
+    upd();
+    return h("div", {},
+      h("div", { class: "head" }, h("div", {}, h("h1", {}, "Sichern"), h("p", {}, "Wähle, was ins Backup soll.")), btn),
+      h("div", { class: "card" }, h("table", {},
+        h("thead", {}, h("tr", {}, h("th", {}), h("th", {}, "Quelle"), h("th", {}, "Pfad"), h("th", {}, "Größe"))),
+        h("tbody", {}, items.map((i) => h("tr", {},
+          h("td", { style: "width:36px" }, h("input", { type: "checkbox", checked: sel.has(i.id), disabled: !i.exists,
+            onchange: (e) => { e.target.checked ? sel.add(i.id) : sel.delete(i.id); upd(); } })),
+          h("td", {}, h("b", {}, i.label), h("div", { class: "muted" }, i.hint)),
+          h("td", {}, h("code", {}, i.path), i.exists ? null : h("div", {}, h("span", { class: "pill warn" }, "nicht gefunden"))),
+          h("td", {}, i.exists ? fmtBytes(i.size) : "–"))))),
+      h("p", { class: "muted", style: "margin-top:12px" },
+        "Tipp: Wenn „Container vor Backup stoppen“ aktiv ist (Einstellungen), werden Container für Appdata konsistent gesichert und danach wieder gestartet.")));
+  },
+
+  async restore() {
+    const backups = await get("backups");
+    const detail = h("div", {});
+    const list = h("div", { class: "card" });
+    const draw = () => {
+      list.replaceChildren(h("h2", {}, "Vorhandene Backups"),
+        backups.length ? h("table", {}, h("tbody", {}, backups.map((b) =>
+          h("tr", { class: "click" + (S.sel === b.name ? " sel" : ""), onclick: () => { S.sel = b.name; draw(); showDetail(b.name); } },
+            h("td", {}, h("b", {}, fmtDate(b.created)), h("div", { class: "muted" }, `${b.host} · Unraid ${b.unraid_version || "?"}`)),
+            h("td", { style: "text-align:right" }, fmtBytes(b.size), h("div", { class: "muted" }, b.items.map((i) => i.id).join(", "))))))) :
+          h("div", { class: "empty" }, "Im Ziel wurden keine Backups gefunden.", h("br"), "Prüfe den Zielpfad unter Einstellungen" + (S.status?.mode === "rescue" ? " bzw. binde das Laufwerk unter „Laufwerke“ ein." : ".")));
+    };
+    const showDetail = guard(async (name) => {
+      const m = await get("backup?name=" + encodeURIComponent(name));
+      const pick = new Map(m.items.map((i) => [i.id, { on: true, target: i.source, only: i.id === "flash" ? "config" : "all" }]));
+      const flashOpts = { config: ["./config", "./extra"], syslinux: ["./config", "./extra", "./syslinux"], all: [] };
+      const inv = m.inventory || {};
+      const group = (t, arr) => arr && arr.length ? h("div", { style: "margin-bottom:10px" }, h("b", {}, `${t} (${arr.length})`),
+        h("div", { class: "chips" }, arr.map((x) => h("span", { class: "chip" }, x.name || x)))) : null;
+      detail.replaceChildren(h("div", { class: "card", style: "margin-top:16px" },
+        h("div", { class: "row" }, h("h2", { style: "margin:0" }, "Backup vom " + fmtDate(m.created)), h("span", { class: "spacer" }),
+          h("button", { class: "btn sm", onclick: guard(async () => { await api("POST", "verify/start", { backup: name }); S.dismissed = null; S.jobOpen = true; S.logNext = 0; S.logLines = []; pollJob(); }) }, "Integrität prüfen"),
+          h("button", { class: "btn sm danger", onclick: () => modal((box, close) => box.append(
+            h("h2", {}, "Backup löschen?"), h("p", {}, `${fmtDate(m.created)} wird unwiderruflich entfernt.`),
+            h("div", { class: "row" }, h("span", { class: "spacer" }), h("button", { class: "btn", onclick: close }, "Abbrechen"),
+              h("button", { class: "btn danger solid", onclick: guard(async () => { await api("DELETE", "backup?name=" + encodeURIComponent(name)); close(); S.sel = null; render(); }) }, "Löschen")))) }, "Löschen")),
+        h("h3", { style: "margin-top:18px" }, "Was wiederhergestellt werden soll"),
+        h("table", {}, h("tbody", {}, m.items.map((i) => {
+          const p = pick.get(i.id);
+          return h("tr", {},
+            h("td", { style: "width:36px" }, h("input", { type: "checkbox", checked: true, onchange: (e) => { p.on = e.target.checked; } })),
+            h("td", {}, h("b", {}, i.label), h("div", { class: "muted" }, fmtBytes(i.bytes_stored) + " gespeichert"),
+              i.id === "flash" ? h("div", { style: "margin-top:8px" }, h("select", { onchange: (e) => { p.only = e.target.value; } },
+                h("option", { value: "config" }, "Nur Konfiguration (config, extra) – empfohlen für frischen Stick"),
+                h("option", { value: "syslinux" }, "Konfiguration + Boot-Optionen (syslinux)"),
+                h("option", { value: "all" }, "Alles im Archiv"))) : null),
+            h("td", { style: "min-width:260px" }, h("label", { class: "f" }, "Ziel"),
+              h("div", { class: "row", style: "flex-wrap:nowrap" }, h("input", { type: "text", value: i.source, oninput: (e) => { p.target = e.target.value; } }),
+                h("button", { class: "btn sm", onclick: (e) => pickFolder(p.target, (v) => { p.target = v; e.target.closest("td").querySelector("input").value = v; }) }, "…"))));
+        }))),
+        h("h3", { style: "margin-top:18px" }, "Inhalt zum Zeitpunkt des Backups"),
+        group("Container", inv.containers), group("Plugins", inv.plugins), group("VMs", inv.vms), group("Docker-Templates", inv.templates),
+        h("div", { class: "row", style: "margin-top:16px" }, h("span", { class: "spacer" }),
+          h("button", { class: "btn primary", onclick: () => {
+            const sel = m.items.filter((i) => pick.get(i.id).on).map((i) => {
+              const p = pick.get(i.id);
+              return { id: i.id, target: p.target, only: i.id === "flash" ? flashOpts[p.only] : [] };
+            });
+            if (!sel.length) return toast("Nichts ausgewählt", true);
+            confirmRestore(name, sel);
+          } }, icon("restore"), "Wiederherstellen…"))));
+    });
+    draw();
+    if (S.sel && backups.some((b) => b.name === S.sel)) showDetail(S.sel);
+    return h("div", {}, h("div", { class: "head" }, h("div", {}, h("h1", {}, "Wiederherstellen"), h("p", {}, "Backup auswählen und Elemente zurückspielen."))), list, detail);
+  },
+
+  async settings() {
+    const cfg = await get("config");
+    const c = JSON.parse(JSON.stringify(cfg));
+    const dayNames = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
+    const dest = h("input", { type: "text", value: c.destination, oninput: (e) => { c.destination = e.target.value; } });
+    const sw = (label, sub, key, obj = c) => h("label", { class: "switch field" },
+      h("input", { type: "checkbox", checked: obj[key], onchange: (e) => { obj[key] = e.target.checked; } }), h("div", {}, label, h("small", {}, sub)));
+    const itemsBox = h("div", {});
+    const drawItems = () => itemsBox.replaceChildren(h("table", {}, h("tbody", {}, c.items.map((it, ix) => h("tr", {},
+      h("td", { style: "width:36px" }, h("input", { type: "checkbox", checked: it.enabled, title: "Standardmäßig sichern", onchange: (e) => { it.enabled = e.target.checked; } })),
+      h("td", {}, h("input", { type: "text", value: it.label, oninput: (e) => { it.label = e.target.value; } }),
+        h("div", { class: "row", style: "margin-top:8px;flex-wrap:nowrap" }, h("input", { type: "text", class: "mono", value: it.path, oninput: (e) => { it.path = e.target.value; } }),
+          h("button", { class: "btn sm", onclick: () => pickFolder(it.path, (v) => { it.path = v; drawItems(); }) }, "…")),
+        h("label", { class: "f", style: "margin-top:8px" }, "Ausschlüsse (ein Muster pro Zeile, relativ z. B. ./Cache)"),
+        h("textarea", { oninput: (e) => { it.exclude = e.target.value.split("\n").map((x) => x.trim()).filter(Boolean); } }, (it.exclude || []).join("\n"))),
+      h("td", { style: "width:90px" }, h("label", { class: "row", title: "Sparse-Dateien effizient behandeln (VM-Disks)" }, h("input", { type: "checkbox", checked: it.sparse, onchange: (e) => { it.sparse = e.target.checked; } }), "sparse"),
+        it.builtin ? null : h("button", { class: "btn sm danger", style: "margin-top:8px", onclick: () => { c.items.splice(ix, 1); drawItems(); } }, "Entfernen")))))),
+      h("button", { class: "btn", style: "margin-top:10px", onclick: () => {
+        c.items.push({ id: "custom" + (c.items.length + 1), label: "Eigener Ordner", path: "/mnt/user/", enabled: true, sparse: false, builtin: false, exclude: [] }); drawItems();
+      } }, "+ Eigenen Ordner hinzufügen"));
+    drawItems();
+    return h("div", {},
+      h("div", { class: "head" }, h("div", {}, h("h1", {}, "Einstellungen")),
+        h("button", { class: "btn primary", onclick: guard(async () => { S.config = await api("PUT", "config", c); toast("Gespeichert"); S.status = await get("status"); }) }, "Speichern")),
+      h("div", { class: "grid g2" },
+        h("div", { class: "card" }, h("h2", {}, "Ziel & Verhalten"),
+          h("div", { class: "field" }, h("label", { class: "f" }, "Backup-Ziel (Ordner)"),
+            h("div", { class: "row", style: "flex-wrap:nowrap" }, dest, h("button", { class: "btn", onclick: () => pickFolder(c.destination, (v) => { c.destination = v; dest.value = v; }) }, "Wählen"))),
+          h("div", { class: "field" }, h("label", { class: "f" }, "Kompression"),
+            h("select", { onchange: (e) => { c.compression = e.target.value; } },
+              [["zstd", "zstd (schnell, empfohlen)"], ["gzip", "gzip"], ["none", "Keine"]].map(([v, t]) => h("option", { value: v, selected: c.compression === v }, t)))),
+          h("div", { class: "field" }, h("label", { class: "f" }, "Backups behalten (0 = alle)"),
+            h("input", { type: "number", min: 0, max: 365, value: c.retention, oninput: (e) => { c.retention = parseInt(e.target.value || "0", 10); } })),
+          sw("Container vor Backup stoppen", "Konsistente Datenbanken; Container werden danach wieder gestartet.", "stop_containers"),
+          sw("VMs vor Backup herunterfahren", "Für konsistente VM-Disks. VMs werden danach wieder gestartet.", "stop_vms")),
+        h("div", { class: "card" }, h("h2", {}, "Zeitplan"),
+          sw("Automatisch sichern", "Läuft nur, solange dieser Dienst läuft.", "enabled", c.schedule),
+          h("div", { class: "field" }, h("label", { class: "f" }, "Uhrzeit"),
+            h("input", { type: "time", value: c.schedule.time, oninput: (e) => { c.schedule.time = e.target.value; } })),
+          h("div", { class: "field" }, h("label", { class: "f" }, "Wochentage"),
+            h("div", { class: "days" }, dayNames.map((n, d) => h("label", {}, h("input", { type: "checkbox", checked: c.schedule.days.includes(d),
+              onchange: (e) => { const s = new Set(c.schedule.days); e.target.checked ? s.add(d) : s.delete(d); c.schedule.days = [...s].sort(); } }), h("span", {}, n))))))),
+      h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Quellen"), itemsBox));
+  },
+
+  async disks() {
+    const devs = await get("disks");
+    const flat = [];
+    const walk = (d, depth) => { flat.push([d, depth]); (d.children || []).forEach((c) => walk(c, depth + 1)); };
+    devs.filter((d) => d.type !== "loop" && d.type !== "rom").forEach((d) => walk(d, 0));
+    const net = { type: "smb", host: "", share: "", user: "", password: "", name: "netz" };
+    const mountDev = (d) => modal((box, close) => {
+      let name = (d.label || d.name || "disk").replace(/[^A-Za-z0-9_-]/g, "");
+      let ro = false;
+      box.append(h("h2", {}, "Einbinden: " + d.path),
+        h("div", { class: "notice warn" }, "Achtung: Unraid-Array-Disks (Parity-geschützt) niemals direkt beschreiben – das macht die Parität ungültig. Schreiben nur auf den neuen Unraid-Stick, Cache-Pools oder Backup-Laufwerke."),
+        h("div", { class: "field" }, h("label", { class: "f" }, "Name"), h("input", { type: "text", value: name, oninput: (e) => { name = e.target.value; } })),
+        h("label", { class: "switch field" }, h("input", { type: "checkbox", onchange: (e) => { ro = e.target.checked; } }), h("div", {}, "Nur lesend einbinden")),
+        h("div", { class: "row" }, h("span", { class: "spacer" }), h("button", { class: "btn", onclick: close }, "Abbrechen"),
+          h("button", { class: "btn primary", onclick: guard(async () => {
+            const r = await api("POST", "mount", { type: "device", device: d.path, name, readonly: ro });
+            toast("Eingebunden unter " + r.mountpoint); close(); render();
+          }) }, "Einbinden")));
+    });
+    return h("div", {},
+      h("div", { class: "head" }, h("div", {}, h("h1", {}, "Laufwerke"), h("p", {}, "Backup-Medium oder neuen Unraid-Stick einbinden.")),
+        h("button", { class: "btn", onclick: render }, "Aktualisieren")),
+      h("div", { class: "card" }, h("table", {},
+        h("thead", {}, h("tr", {}, ["Gerät", "Größe", "Dateisystem", "Name", "Eingebunden", ""].map((t) => h("th", {}, t)))),
+        h("tbody", {}, flat.map(([d, depth]) => h("tr", {},
+          h("td", { style: `padding-left:${10 + depth * 20}px` }, h("code", {}, d.path), d.model ? h("div", { class: "muted" }, d.model) : null),
+          h("td", {}, fmtBytes(d.size)), h("td", {}, d.fstype || "–"), h("td", {}, d.label || "–"),
+          h("td", {}, d.mountpoint ? h("code", {}, d.mountpoint) : "–"),
+          h("td", {}, d.fstype && !d.mountpoint ? h("button", { class: "btn sm", onclick: () => mountDev(d) }, "Einbinden")
+            : d.mountpoint?.startsWith("/mnt/ub/") ? h("button", { class: "btn sm", onclick: guard(async () => { await api("POST", "umount", { mountpoint: d.mountpoint }); render(); }) }, "Lösen") : null)))))),
+      h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Netzwerk-Freigabe einbinden"),
+        h("div", { class: "grid g4" },
+          h("div", {}, h("label", { class: "f" }, "Typ"), h("select", { onchange: (e) => { net.type = e.target.value; } }, h("option", { value: "smb" }, "SMB/CIFS"), h("option", { value: "nfs" }, "NFS"))),
+          h("div", {}, h("label", { class: "f" }, "Server (IP/Name)"), h("input", { type: "text", oninput: (e) => { net.host = e.target.value; } })),
+          h("div", {}, h("label", { class: "f" }, "Freigabe / Export"), h("input", { type: "text", placeholder: "backups bzw. /mnt/user/backups", oninput: (e) => { net.share = e.target.value; } })),
+          h("div", {}, h("label", { class: "f" }, "Name lokal"), h("input", { type: "text", value: net.name, oninput: (e) => { net.name = e.target.value; } })),
+          h("div", {}, h("label", { class: "f" }, "Benutzer (SMB)"), h("input", { type: "text", oninput: (e) => { net.user = e.target.value; } })),
+          h("div", {}, h("label", { class: "f" }, "Passwort (SMB)"), h("input", { type: "password", oninput: (e) => { net.password = e.target.value; } }))),
+        h("div", { class: "row", style: "margin-top:14px" }, h("button", { class: "btn primary", onclick: guard(async () => {
+          const r = await api("POST", "mount", net); toast("Eingebunden unter " + r.mountpoint); render();
+        }) }, "Einbinden"))));
+  },
+
+  async guide() {
+    const code = (t) => h("code", {}, t);
+    return h("div", {},
+      h("div", { class: "head" }, h("div", {}, h("h1", {}, "Anleitung: Neuinstallation"), h("p", {}, "So bekommst du deinen Server nach einem Totalausfall zurück."))),
+      h("div", { class: "card" }, h("ol", { class: "steps" },
+        h("li", {}, h("b", {}, "Backup-Medium bereithalten"), "USB-Platte, NAS-Freigabe oder ein Share auf einem anderen Server mit deinem Backup-Ordner ", code("unraid-backup/"), "."),
+        h("li", {}, h("b", {}, "Neuen Unraid-Stick erstellen"), "Mit dem offiziellen USB Creator von Unraid einen frischen Stick erzeugen (Lizenz-Hinweis unten)."),
+        h("li", {}, h("b", {}, "Rescue-System starten"), "Vom Ventoy-Stick mit dieser ISO booten, im Browser ", code("http://<IP>:8787"), " öffnen (IP steht auf dem Bildschirm)."),
+        h("li", {}, h("b", {}, "Laufwerke einbinden"), "Unter „Laufwerke“ das Backup-Medium und den neuen Unraid-Stick (Label UNRAID) einbinden. Danach unter „Einstellungen“ das Backup-Ziel setzen."),
+        h("li", {}, h("b", {}, "Stick-Konfiguration zurückspielen"), "„Wiederherstellen“ → Backup wählen → nur „Unraid-Stick“ → Ziel auf den eingebundenen neuen Stick setzen (z. B. ", code("/mnt/ub/UNRAID"), ")."),
+        h("li", {}, h("b", {}, "Unraid starten"), "Mit dem neuen Stick booten. Array-Zuordnung, Netzwerk, Shares, Benutzer und Plugins sind wieder da. Array starten."),
+        h("li", {}, h("b", {}, "Appdata & VMs zurückholen"), "Dieses Programm als Docker-Container wieder starten (Template ist im Stick-Backup) und Appdata, VM-Definitionen und ggf. VM-Disks wiederherstellen – oder bereits im Rescue-System auf einen Cache-Pool."),
+        h("li", {}, h("b", {}, "Container neu erstellen"), "Docker aktivieren → Apps → „Previous Apps“ → alle Container auswählen und installieren. Sie nutzen die wiederhergestellten Templates und Appdata."),
+        h("li", {}, h("b", {}, "VM-Dienst aktivieren"), "Falls libvirt.img zurückgespielt wurde, sind alle VMs sofort wieder da."))),
+      h("div", { class: "notice warn", style: "margin-top:16px" }, h("b", {}, "Lizenz: "), "Die Unraid-Lizenz ist an die GUID des Sticks gebunden. Ein neuer Stick braucht eine Lizenzübertragung (einmal pro Jahr kostenlos über das Unraid-Konto). Wird der alte Stick repariert/geklont, bleibt die ", code("Pro.key"), " aus dem Backup gültig."),
+      h("div", { class: "notice warn" }, h("b", {}, "Parity: "), "Schreibe nie direkt auf Array-Disks (/dev/sdX) aus dem Rescue-System. Nur Stick, Cache-Pools und Backup-Laufwerke. Daten auf Array-Disks erst nach dem Array-Start aus Unraid heraus zurückspielen."));
+  },
+};
+
+/* ---------------------------------------------------------------- restore confirm */
+function confirmRestore(name, sel) {
+  modal((box, close) => {
+    let typed = "";
+    const go = h("button", { class: "btn danger solid", disabled: true, onclick: guard(async () => {
+      await api("POST", "restore/start", { backup: name, items: sel, confirm: true });
+      close(); S.dismissed = null; S.jobOpen = true; S.logNext = 0; S.logLines = []; pollJob();
+    }) }, "Jetzt wiederherstellen");
+    box.append(h("h2", {}, "Wiederherstellung bestätigen"),
+      h("div", { class: "notice warn" }, "Vorhandene Dateien im Ziel werden überschrieben. Bei Container-Daten sollten die betroffenen Container vorher gestoppt sein."),
+      h("table", {}, h("tbody", {}, sel.map((s) => h("tr", {}, h("td", {}, h("b", {}, s.id)), h("td", {}, h("code", {}, s.target)),
+        h("td", {}, s.only.length ? "nur " + s.only.join(", ") : "alles"))))),
+      h("div", { class: "field", style: "margin-top:16px" }, h("label", { class: "f" }, "Tippe WIEDERHERSTELLEN zur Bestätigung"),
+        h("input", { type: "text", oninput: (e) => { typed = e.target.value; go.disabled = typed.trim() !== "WIEDERHERSTELLEN"; } })),
+      h("div", { class: "row" }, h("span", { class: "spacer" }), h("button", { class: "btn", onclick: close }, "Abbrechen"), go));
+  });
+}
+
+/* ---------------------------------------------------------------- boot */
+(async function init() {
+  S.route = location.hash.slice(1) || "dashboard";
+  window.addEventListener("hashchange", () => { S.route = location.hash.slice(1) || "dashboard"; render(); });
+  try { S.status = await get("status"); } catch (e) { toast(e.message, true); }
+  await render();
+  setInterval(pollJob, 1200);
+  pollJob();
+})();
