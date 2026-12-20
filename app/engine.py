@@ -60,6 +60,8 @@ def default_items():
 
 def default_config():
     return {
+        # Backup-Ziele (restic-Repositories); das alte Einzelziel unten wird beim ersten Start zum Ziel "Standard"
+        "targets": [], "targets_set": False,
         "destination": env("UB_DEST", "/backups"),
         # Netzwerk-Freigabe als Ziel (ersetzt "destination", wenn enabled)
         "share": {"enabled": False, "type": "smb", "host": "", "share": "", "subpath": "unraid-backups",

@@ -14,19 +14,30 @@ Komplett-Backup und Wiederherstellung für Unraid mit moderner Web-GUI – auch 
 | Eigene Ordner | beliebig, in den Einstellungen | – |
 
 Dazu ein **Inventar** (Container, VMs, Plugins) und die VM-XMLs als Klartext im `manifest.json`.
-Archive sind normale `tar.zst`-Dateien mit SHA-256-Prüfsumme – man kommt auch ohne dieses Programm
-heran (siehe `RESTORE.txt` im Backup-Ordner).
+Die Backups sind restic-Repositories – man kommt auch ohne dieses Programm heran (siehe unten).
 
-## Backup-Ziel: Netzwerk-Freigabe
+## Backup-Ziele und Verschlüsselung (restic)
 
-Unter *Einstellungen → Wohin sichern?* wählst du eine **SMB- oder NFS-Freigabe** (Server, Freigabe,
-Unterordner, Zugangsdaten; bei SMB mit „Suchen“-Knopf und „Verbindung testen“). Das Programm bindet
-sie bei Bedarf selbst ein, sichert dorthin und liest beim Wiederherstellen von dort – im Docker- wie im
-Rescue-Modus. Alle Backups der Freigabe erscheinen unter *Wiederherstellen*.
+Gesichert wird mit [restic](https://restic.net): **immer verschlüsselt** (AES-256), **mit Versionen** und **dedupliziert** –
+nach dem ersten Vollbackup werden nur noch Änderungen übertragen. Unter *Einstellungen → Backup-Ziele* legst du ein oder
+mehrere Ziele an:
 
-- Im Docker-Container wird dafür `--cap-add=SYS_ADMIN` benötigt (im Template/Compose enthalten).
-- Das Passwort liegt nur in `config.json` (Rechte 600) und wird nie an die GUI zurückgeliefert.
-- Alternativ geht weiterhin ein lokaler Ordner (z. B. ein per Unassigned Devices eingebundenes Laufwerk).
+- **Ordner / Laufwerk** (z. B. ein per Unassigned Devices eingebundenes USB-Laufwerk),
+- **Netzwerk-Freigabe** per SMB oder NFS (Server, Freigabe, Unterordner, Zugangsdaten; „Verbindung testen“).
+
+Jedes Backup kann auf alle oder ausgewählte Ziele gehen. In jedem Ziel liegt ein Repository im Ordner `unraid-backup-restic`.
+Liegt dort schon eines (z. B. nach einer Neuinstallation), wird es weiterverwendet.
+
+- Das **Backup-Passwort** wird automatisch erzeugt und liegt in `/config/restic.pass` (nicht im Ziel). Wer nur das Ziel stiehlt, kann nichts lesen.
+- Der **Notfallschlüssel** (Einstellungen → Verschlüsselung) ist ein zweites Passwort für alle Repositories: ausdrucken oder im
+  Passwortmanager sichern. Ohne Backup-Passwort *und* Notfallschlüssel sind die Backups unwiderruflich unlesbar.
+- Im Docker-Container wird für SMB/NFS `--cap-add=SYS_ADMIN` benötigt (im Template/Compose enthalten).
+- Das bisherige Einzelziel wird beim ersten Start automatisch zum Ziel „Standard“. **Alte Backups** (`tar.zst`/age) bleiben in
+  der Liste (als „Altformat“) und lassen sich weiter wiederherstellen; neue entstehen nur noch mit restic.
+- Aufbewahrung: die letzten *N* Läufe je Ziel; ein Lauf wird immer als Ganzes entfernt.
+- Ohne dieses Programm: `restic -r <Ziel>/unraid-backup-restic snapshots` (Passwort oder Notfallschlüssel). Details in `RESTORE.txt` im Meta-Snapshot.
+
+Geplant: SFTP, S3, OneDrive, Google Drive (siehe `docs/RESTIC.md`).
 
 ## Weitere Funktionen
 

@@ -256,3 +256,106 @@ def restore_dump(job, bdir, entry, keyfile, decomp_cmd, target=None):
     bad = [p.returncode for p in procs if p.returncode != 0]
     if bad:
         raise RuntimeError("Entschlüsseln/Entpacken fehlgeschlagen (Code %s)" % bad)
+
+
+def dump_to_repo(job, repo, run_tag, host, cfg_db, appdata):
+    """Wie dump_all, aber direkt in ein restic-Repository (restic verschlüsselt). -> Manifest-Einträge."""
+    import resticeng
+    entries = []
+    skip = set(cfg_db.get("skip") or [])
+    targets = find_containers(skip)
+    sqlite_files = find_sqlite(appdata) if cfg_db.get("sqlite") and os.path.isdir(appdata) else []
+    if not targets and not sqlite_files:
+        job.say("Keine Datenbank-Container gefunden – es werden keine Dumps erstellt.")
+        return entries
+    for t in targets:
+        job.check()
+        job.step = "Datenbank sichern: %s" % t["name"]
+        job.say("Dump %s (%s, %s) …" % (t["name"], t["kind"], t["image"]))
+        fname = "/db/%s.%s.sql" % (t["name"], t["kind"])
+        script = PG_CMD if t["kind"] == "postgres" else MY_CMD
+        entry = {"kind": t["kind"], "container": t["name"], "image": t["image"], "file": fname, "encrypted": False}
+        try:
+            r = repo.backup_command(job, ["docker", "exec", t["name"], "sh", "-c", script], fname,
+                                    [run_tag, "db:" + t["name"]], host)
+            entry.update({"ok": True, "snapshot_id": r["snapshot_id"], "bytes_stored": r["bytes_processed"]})
+            job.say("  fertig: %s" % U.human(r["bytes_processed"]))
+        except U.Cancelled:
+            raise
+        except Exception as e:  # noqa
+            entry.update({"ok": False, "error": str(e)[:300]})
+            job.say("  Dump von %s fehlgeschlagen: %s" % (t["name"], e), "warn")
+        entries.append(entry)
+    if sqlite_files and not U.which("sqlite3"):
+        job.say("sqlite3 ist nicht installiert – SQLite-Dateien werden übersprungen.", "warn")
+        sqlite_files = []
+    for p in sqlite_files:
+        job.check()
+        rel = os.path.relpath(p, appdata)
+        job.step = "SQLite sichern: %s" % rel
+        fname = "/db/" + re.sub(r"[^A-Za-z0-9_.-]", "_", rel.replace("/", "__")) + ".sqlite"
+        entry = {"kind": "sqlite", "source": p, "file": fname, "encrypted": False}
+        tmpdir = tempfile.mkdtemp(prefix="ubsql-")
+        try:
+            snap = os.path.join(tmpdir, "snap.db")
+            r = subprocess.run(["sqlite3", p, ".timeout 5000", ".backup '%s'" % snap], capture_output=True, text=True, timeout=1800)
+            if r.returncode != 0 or not os.path.isfile(snap):
+                raise RuntimeError((r.stderr or "sqlite3 .backup fehlgeschlagen").strip()[:200])
+            res = repo.backup_command(job, ["cat", snap], fname, [run_tag, "db:" + os.path.basename(p)], host)
+            entry.update({"ok": True, "snapshot_id": res["snapshot_id"], "bytes_stored": res["bytes_processed"]})
+        except U.Cancelled:
+            raise
+        except Exception as e:  # noqa
+            entry.update({"ok": False, "error": str(e)[:300]})
+            job.say("  SQLite %s fehlgeschlagen: %s" % (rel, e), "warn")
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        entries.append(entry)
+    return entries
+
+
+def restore_from_repo(job, repo, entry, target=None):
+    """Spielt einen Dump aus dem Repository zurück (SQL in den Container, SQLite als Datei)."""
+    if not entry.get("snapshot_id"):
+        raise RuntimeError("Dump nicht gefunden.")
+    dump = repo.dump_stream(job, entry["snapshot_id"], entry["file"])
+    try:
+        if entry["kind"] == "sqlite":
+            dest = target or entry["source"]
+            if not os.path.isabs(dest):
+                raise RuntimeError("Zielpfad muss absolut sein")
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            if os.path.exists(dest):
+                keep = dest + ".pre-restore-" + time.strftime("%Y%m%d-%H%M%S")
+                os.rename(dest, keep)
+                job.say("Vorhandene Datei gesichert als %s" % os.path.basename(keep))
+                for sfx in ("-wal", "-shm"):
+                    if os.path.exists(dest + sfx):
+                        os.rename(dest + sfx, keep + sfx)
+            with open(dest, "wb") as out:
+                shutil.copyfileobj(dump.stdout, out, 1 << 20)
+        else:
+            container = entry.get("container", "")
+            if not NAME_RE.match(container):
+                raise RuntimeError("Ungültiger Container-Name")
+            script = PG_RESTORE if entry["kind"] == "postgres" else MY_RESTORE
+            errf = tempfile.TemporaryFile()
+            r = job.track(subprocess.Popen(["docker", "exec", "-i", container, "sh", "-c", script],
+                                           stdin=dump.stdout, stdout=subprocess.DEVNULL, stderr=errf))
+            dump.stdout.close()
+            r.wait()
+            errf.seek(0)
+            msgs = [m for m in errf.read().decode("utf-8", "replace").splitlines() if "already exists" not in m]
+            errf.close()
+            for m in msgs[:10]:
+                job.say(m, "warn")
+            if r.returncode != 0:
+                raise RuntimeError("Einspielen in %s fehlgeschlagen (Code %s)%s" % (container, r.returncode, ": " + msgs[0] if msgs else ""))
+    finally:
+        try:
+            dump.stdout.close()
+        except OSError:
+            pass
+        dump.wait()
+    if dump.returncode != 0 and not job._cancel.is_set():
+        raise RuntimeError("restic dump fehlgeschlagen (Code %s)" % dump.returncode)

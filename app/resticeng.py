@@ -251,6 +251,11 @@ class Repo:
         _check_id(snapshot)
         return self.run("dump", snapshot, path, timeout=timeout)
 
+    def dump_stream(self, job, snapshot, path):
+        """Startet `restic dump` und gibt den Prozess zurück (stdout = Inhalt). Aufrufer liest und wartet."""
+        _check_id(snapshot)
+        return self._popen(job, "dump", snapshot, path)
+
     def ls(self, snapshot, path="/", limit=5000):
         """Direkte Kinder von `path` in einem Snapshot -> [{name, type, size}]."""
         _check_id(snapshot)

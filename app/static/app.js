@@ -217,8 +217,10 @@ function pickFolder(start, onPick) {
 const stat = (title, value, sub, extra, ic) =>
   h("div", { class: "card stat" }, ic ? h("div", { class: "ico" }, icon(ic)) : null, h("h3", {}, title), h("div", { class: "v" }, value), h("div", { class: "s" }, sub), extra);
 
-async function startBackup(ids, selection) {
-  await api("POST", "backup/start", ids ? { items: ids, selection: selection || {} } : {});
+async function startBackup(ids, selection, targets) {
+  const body = ids ? { items: ids, selection: selection || {} } : {};
+  if (targets && targets.length) body.targets = targets;
+  await api("POST", "backup/start", body);
   S.dismissed = null; S.jobOpen = true; S.logNext = 0; S.logLines = [];
   await pollJob();
 }
@@ -233,7 +235,7 @@ const PAGES = {
     if (d.error) warns.push(["bad", `Die Netzwerk-Freigabe ${d.share} ist nicht erreichbar: ${d.error}`]);
     else if (!d.share && !d.exists) warns.push(["bad", `Das Backup-Ziel ${d.path} existiert nicht. Bitte unter „Einstellungen“ eine Freigabe oder einen Ordner wählen.`]);
     else if (!d.writable) warns.push(["warn", `Das Backup-Ziel ${d.path} ist nicht beschreibbar (nur Wiederherstellung möglich).`]);
-    if (!st.tools.zstd) warns.push(["warn", "zstd ist nicht installiert – es wird gzip verwendet (langsamer, größer)."]);
+    if (!st.tools.restic) warns.push(["bad", "restic ist nicht installiert – neue Backups und deren Wiederherstellung sind nicht möglich. (Im Rescue-ISO erst ab dem nächsten Release enthalten.)"]);
     if (st.mode !== "rescue" && !st.tools.docker) warns.push(["info", "Docker-Socket nicht eingebunden – Container können nicht automatisch gestoppt werden."]);
     const rt = st.restore_test;
     if (rt && !rt.ok) warns.push(["bad", `Der letzte Restore-Test (${fmtAgo(rt.at)}) ist fehlgeschlagen: ${rt.error || "unbekannter Fehler"}`]);
@@ -299,8 +301,16 @@ const PAGES = {
         if (ch.length && m.kids.size < ch.length) selection[id] = [...m.kids];
       }
       if (!ids.length) return toast("Nichts ausgewählt", true);
-      await startBackup(ids, selection);
+      const tg = (st.targets || []).filter((t) => pickedTargets.has(t.id));
+      if ((st.targets || []).length && !tg.length) return toast("Kein Ziel ausgewählt", true);
+      await startBackup(ids, selection, tg.map((t) => t.id));
     }) }, icon("save"), "Backup starten");
+    const pickedTargets = new Set((st.targets || []).map((t) => t.id));
+    const targetPick = (st.targets || []).length > 1 ? h("div", { class: "card", style: "margin-bottom:16px" },
+      h("h2", {}, "Wohin sichern?"),
+      h("div", { class: "chips" }, st.targets.map((t) => h("label", { class: "chip", style: "cursor:pointer;gap:8px" },
+        h("input", { type: "checkbox", checked: true, onchange: (e) => { e.target.checked ? pickedTargets.add(t.id) : pickedTargets.delete(t.id); } }),
+        t.name, h("span", { class: "muted" }, t.path))))) : null;
     const drawSummary = () => {
       let total = 0, unknown = false, nSrc = 0, nDirs = 0;
       for (const m of model.values()) {
@@ -388,6 +398,7 @@ const PAGES = {
     } });
     return h("div", {},
       h("div", { class: "head" }, h("div", {}, h("h1", {}, "Sichern"), h("p", {}, "Wähle aus, was ins Backup soll. Ordner lassen sich einzeln abwählen.")), search),
+      targetPick,
       cards,
       h("div", { class: "card sumcard" }, summary, startBtn),
       h("p", { class: "muted", style: "margin-top:14px" },
@@ -403,9 +414,10 @@ const PAGES = {
         backups.length ? h("table", {}, h("tbody", {}, backups.map((b) =>
           h("tr", { class: "click" + (S.sel === b.name ? " sel" : ""), onclick: () => { S.sel = b.name; draw(); showDetail(b.name); } },
             h("td", {}, h("b", {}, fmtDate(b.created)), b.encrypted ? h("span", { class: "pill ok", style: "margin-left:8px" }, "🔒 verschlüsselt") : null,
+              b.engine === "restic" ? h("span", { class: "pill", style: "margin-left:8px" }, b.target_name) : h("span", { class: "pill warn", style: "margin-left:8px" }, "Altformat"),
               h("div", { class: "muted" }, `${b.host} · Unraid ${b.unraid_version || "?"}`)),
-            h("td", { style: "text-align:right" }, fmtBytes(b.size), h("div", { class: "muted" }, b.items.map((i) => i.id).join(", "))))))) :
-          h("div", { class: "empty" }, "Im Ziel wurden keine Backups gefunden.", h("br"), "Wähle unter „Einstellungen“ die Netzwerk-Freigabe, auf der deine Backups liegen."));
+            h("td", { style: "text-align:right" }, b.size ? fmtBytes(b.size) : "", h("div", { class: "muted" }, b.items.map((i) => i.id).join(", "))))))) :
+          h("div", { class: "empty" }, "In den Zielen wurden keine Backups gefunden.", h("br"), "Lege unter „Einstellungen“ ein Backup-Ziel an – auch ein Ziel, auf dem schon Backups liegen."));
     };
     const showDetail = guard(async (name) => {
       const m = await get("backup?name=" + encodeURIComponent(name));
@@ -602,6 +614,103 @@ const PAGES = {
           h("span", { class: "muted" }, "Healthchecks: schreibt nur ins Log. Kuma: setzt den Monitor auf „up“.")));
     };
     drawMon();
+    // ---- Backup-Ziele ----
+    const tBox = h("div", {});
+    const tpl = () => ({ id: "", name: "", kind: "folder", enabled: true, path: "/mnt/user/backups", host: "", share: "", subpath: "", user: "", password: "", smb_version: "" });
+    const saveTargets = guard(async () => {
+      S.config = await api("PUT", "config", { targets: c.targets });
+      c.targets = JSON.parse(JSON.stringify(S.config.targets));
+      S.status = await get("status"); drawTargets();
+    });
+    const editTarget = (orig) => modal((box, close) => {
+      const t = JSON.parse(JSON.stringify(orig));
+      const body = h("div", {}), result = h("div", { style: "margin-top:10px" });
+      const field = (label, input) => h("div", { class: "field" }, h("label", { class: "f" }, label), input);
+      const draw = () => {
+        const net = t.kind !== "folder";
+        body.replaceChildren(
+          h("div", { class: "grid", style: "grid-template-columns:1fr 1fr" },
+            field("Name", h("input", { type: "text", value: t.name, placeholder: "z. B. NAS im Büro", oninput: (e) => { t.name = e.target.value; } })),
+            field("Art", h("select", { onchange: (e) => { t.kind = e.target.value; draw(); } },
+              [["folder", "Ordner / Laufwerk (z. B. USB)"], ["smb", "Netzwerk-Freigabe (SMB)"], ["nfs", "Netzwerk-Freigabe (NFS)"]].map(([v, l]) => h("option", { value: v, selected: t.kind === v }, l))))),
+          !net ? field("Ordner", h("div", { class: "row", style: "flex-wrap:nowrap" }, h("input", { type: "text", id: "tpath", value: t.path, oninput: (e) => { t.path = e.target.value; } }),
+            h("button", { class: "btn", onclick: () => pickFolder(t.path, (v) => { t.path = v; $("#tpath").value = v; }) }, "Wählen")))
+          : h("div", {},
+            h("div", { class: "grid", style: "grid-template-columns:1fr 1fr" },
+              field("Server (IP oder Name)", h("input", { type: "text", value: t.host, placeholder: "192.168.1.20", oninput: (e) => { t.host = e.target.value; } })),
+              field(t.kind === "nfs" ? "Export-Pfad" : "Freigabe", h("input", { type: "text", value: t.share, placeholder: t.kind === "nfs" ? "/mnt/user/backups" : "backups", oninput: (e) => { t.share = e.target.value; } }))),
+            field("Unterordner in der Freigabe", h("input", { type: "text", value: t.subpath, placeholder: "unraid-backups", oninput: (e) => { t.subpath = e.target.value; } })),
+            t.kind === "smb" ? h("div", { class: "grid", style: "grid-template-columns:1fr 1fr" },
+              field("Benutzer (leer = Gast)", h("input", { type: "text", value: t.user, autocomplete: "off", oninput: (e) => { t.user = e.target.value; } })),
+              field("Passwort", h("input", { type: "password", autocomplete: "new-password", placeholder: t.has_password ? "•••••••• (gespeichert)" : "", oninput: (e) => { t.password = e.target.value; } }))) : null));
+      };
+      draw();
+      const test = guard(async () => {
+        result.replaceChildren(h("span", { class: "muted" }, "Verbinde …"));
+        try {
+          const r = await api("POST", "target/test", { target: t });
+          const repoTxt = { new: "Hier wird beim ersten Backup ein neues verschlüsseltes Repository angelegt.",
+            exists: `Es liegt bereits ein Repository mit ${r.runs} Backup(s) dort – es wird weiterverwendet.`,
+            "wrong-password": "Dort liegt ein Repository, das mit einem anderen Passwort verschlüsselt ist. Zum Öffnen wird das alte Backup-Passwort (oder der Notfallschlüssel) benötigt." }[r.repo];
+          result.replaceChildren(h("div", { class: "notice " + (r.repo === "wrong-password" ? "warn" : "info") }, "✔ Verbunden und beschreibbar · " + fmtBytes(r.free) + " frei. ", repoTxt));
+        } catch (e) { result.replaceChildren(h("div", { class: "notice bad" }, e.message)); }
+      });
+      box.append(h("h2", {}, orig.id ? "Ziel bearbeiten" : "Ziel hinzufügen"), body, result,
+        h("div", { class: "row", style: "margin-top:12px" }, h("button", { class: "btn", onclick: test }, "Verbindung testen"), h("span", { class: "spacer" }),
+          h("button", { class: "btn", onclick: close }, "Abbrechen"),
+          h("button", { class: "btn primary", onclick: () => {
+            if (orig.id) c.targets = c.targets.map((x) => x.id === orig.id ? t : x); else c.targets.push(t);
+            close(); saveTargets();
+          } }, "Speichern")));
+    });
+    const drawTargets = () => {
+      const stt = new Map(((S.status && S.status.targets) || []).map((x) => [x.id, x]));
+      tBox.replaceChildren(
+        ...(c.targets.length ? c.targets.map((t) => {
+          const x = stt.get(t.id);
+          return h("div", { class: "card", style: "background:var(--panel2);margin-bottom:12px;box-shadow:none" },
+            h("div", { class: "row" }, h("b", {}, t.name), h("span", { class: "pill" }, { folder: "Ordner", smb: "SMB", nfs: "NFS" }[t.kind]),
+              x && x.error ? h("span", { class: "pill bad" }, "nicht erreichbar") : x && x.exists ? h("span", { class: "pill ok" }, fmtBytes(x.free) + " frei") : null,
+              !t.enabled ? h("span", { class: "pill warn" }, "pausiert") : null,
+              h("span", { class: "spacer" }),
+              h("button", { class: "btn sm", onclick: () => { t.enabled = !t.enabled; saveTargets(); } }, t.enabled ? "Pausieren" : "Aktivieren"),
+              h("button", { class: "btn sm", onclick: () => editTarget(t) }, "Bearbeiten"),
+              h("button", { class: "btn sm danger", onclick: () => modal((box, close) => box.append(h("h2", {}, "Ziel entfernen?"),
+                h("p", {}, `„${t.name}“ wird aus der Liste entfernt. Die dort gespeicherten Backups bleiben unverändert liegen und lassen sich später wieder als Ziel hinzufügen.`),
+                h("div", { class: "row" }, h("span", { class: "spacer" }), h("button", { class: "btn", onclick: close }, "Abbrechen"),
+                  h("button", { class: "btn danger solid", onclick: () => { c.targets = c.targets.filter((y) => y.id !== t.id); close(); saveTargets(); } }, "Entfernen")))) }, "Entfernen")),
+            h("div", { class: "muted", style: "margin-top:6px" }, t.kind === "folder" ? t.path : `${t.kind === "nfs" ? "" : "//"}${t.host}${t.kind === "nfs" ? ":" : "/"}${t.share}${t.subpath ? "/" + t.subpath : ""}`),
+            x && x.error ? h("div", { class: "notice bad", style: "margin-top:8px" }, x.error) : null);
+        }) : [h("div", { class: "empty" }, "Noch kein Ziel. Lege ein Ziel an, bevor du das erste Backup startest.")]),
+        h("div", { class: "row" }, h("button", { class: "btn primary", onclick: () => editTarget(tpl()) }, "+ Ziel hinzufügen"),
+          h("span", { class: "muted" }, "Mehrere Ziele sind möglich – jedes Backup kann auf alle oder ausgewählte Ziele gehen.")));
+    };
+    drawTargets();
+    // ---- Verschlüsselung & Notfallschlüssel ----
+    const secBox = h("div", {});
+    const showKey = (key, first) => modal((box, close) => {
+      box.append(h("h2", {}, "Notfallschlüssel"),
+        h("div", { class: "notice warn" }, first ? [h("b", {}, "Jetzt sichern! "), "Drucke ihn aus oder bewahre ihn getrennt vom Server auf (Passwortmanager, Safe). "] : null,
+          "Mit diesem Schlüssel – oder dem Backup-Passwort – lässt sich jedes Backup öffnen. Ohne beides sind die Daten unwiderruflich unlesbar."),
+        h("pre", { class: "mono", style: "font-size:20px;text-align:center;padding:16px;border:1px dashed var(--line);border-radius:10px;user-select:all" }, key),
+        h("div", { class: "row" }, h("button", { class: "btn", onclick: () => { navigator.clipboard && navigator.clipboard.writeText(key); toast("Kopiert"); } }, "Kopieren"),
+          h("button", { class: "btn", onclick: () => window.print() }, "Drucken"), h("span", { class: "spacer" }), h("button", { class: "btn primary", onclick: () => { close(); drawSec(); } }, "Erledigt")));
+    });
+    const drawSec = () => {
+      const has = c.emergency_key;
+      secBox.replaceChildren(
+        h("p", { class: "muted", style: "margin-top:0" }, "Alle Backups sind mit restic verschlüsselt (AES-256) und lassen sich nur mit dem Backup-Passwort oder dem Notfallschlüssel öffnen. Das Backup-Passwort wird automatisch erzeugt und liegt im Konfigurationsordner dieses Programms (/config) – nicht im Backup-Ziel. Wer nur das Ziel stiehlt, kann nichts lesen."),
+        has ? h("div", { class: "notice info" }, "✔ Ein Notfallschlüssel wurde erzeugt und allen Zielen hinzugefügt.") :
+          h("div", { class: "notice warn" }, "Es gibt noch keinen Notfallschlüssel. Ohne ihn sind deine Backups verloren, wenn dieser Server samt Konfigurationsordner ausfällt."),
+        h("div", { class: "row" },
+          has ? h("button", { class: "btn", onclick: guard(async () => { const r = await api("POST", "crypto/emergency", { action: "show", confirm: true }); showKey(r.key, false); }) }, "Notfallschlüssel anzeigen")
+            : h("button", { class: "btn primary", onclick: guard(async () => {
+                const r = await api("POST", "crypto/emergency", {});
+                c.emergency_key = true; showKey(r.key, true);
+                if (Object.keys(r.errors || {}).length) toast("Nicht in allen Zielen hinzugefügt: " + Object.keys(r.errors).join(", "), true);
+              }) }, "Notfallschlüssel erzeugen")));
+    };
+    drawSec();
     const rtBox = h("div", {});
     const drawRt = () => {
       const r = c.restore_test, last = S.status && S.status.restore_test;
@@ -709,17 +818,10 @@ const PAGES = {
     return h("div", {},
       h("div", { class: "head" }, h("div", {}, h("h1", {}, "Einstellungen")),
         h("button", { class: "btn primary", onclick: guard(async () => { S.config = await api("PUT", "config", c); toast("Gespeichert"); S.status = await get("status"); }) }, "Speichern")),
+      h("div", { class: "card", style: "margin-bottom:16px" }, h("h2", {}, "Backup-Ziele"), tBox),
       h("div", { class: "grid g2" },
         h("div", { class: "card" }, h("h2", {}, "Ziel & Verhalten"),
-          h("div", { class: "field" }, h("label", { class: "f" }, "Wohin sichern?"),
-            h("select", { onchange: (e) => { c.share.enabled = e.target.value === "share"; drawDest(); } },
-              h("option", { value: "share", selected: c.share.enabled }, "Netzwerk-Freigabe (SMB / NFS)"),
-              h("option", { value: "local", selected: !c.share.enabled }, "Lokaler Ordner / bereits eingebundenes Laufwerk"))),
-          destBox,
-          h("div", { class: "field" }, h("label", { class: "f" }, "Kompression"),
-            h("select", { onchange: (e) => { c.compression = e.target.value; } },
-              [["zstd", "zstd (schnell, empfohlen)"], ["gzip", "gzip"], ["none", "Keine"]].map(([v, t]) => h("option", { value: v, selected: c.compression === v }, t)))),
-          h("div", { class: "field" }, h("label", { class: "f" }, "Backups behalten (0 = alle)"),
+          h("div", { class: "field" }, h("label", { class: "f" }, "Läufe behalten je Ziel (0 = alle)"),
             h("input", { type: "number", min: 0, max: 365, value: c.retention, oninput: (e) => { c.retention = parseInt(e.target.value || "0", 10); } })),
           sw("Container vor Backup stoppen", "Konsistente Datenbanken; Container werden danach wieder gestartet.", "stop_containers"),
           sw("VMs vor Backup herunterfahren", "Für konsistente VM-Disks. VMs werden danach wieder gestartet.", "stop_vms"),
@@ -732,7 +834,7 @@ const PAGES = {
           h("div", { class: "field" }, h("label", { class: "f" }, "Wochentage"),
             h("div", { class: "days" }, dayNames.map((n, d) => h("label", {}, h("input", { type: "checkbox", checked: c.schedule.days.includes(d),
               onchange: (e) => { const s = new Set(c.schedule.days); e.target.checked ? s.add(d) : s.delete(d); c.schedule.days = [...s].sort(); } }), h("span", {}, n))))))),
-      h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Verschlüsselung"), encBox),
+      h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Verschlüsselung & Notfallschlüssel"), secBox),
       h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Benachrichtigungen"), nBox),
       h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Restore-Test"), rtBox),
       h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Ping-Überwachung"), mBox),

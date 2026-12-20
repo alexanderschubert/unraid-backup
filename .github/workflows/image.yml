@@ -77,7 +77,7 @@ jobs:
       - name: restic-Tests im Image (festgelegte restic-Version)
         run: |
           docker run --rm -v "$PWD:/p:ro" --entrypoint sh unraid-backup:probe -c \
-            'cp -r /p /w && cd /w && python3 tests/test_restic.py'
+            'cp -r /p /w && cd /w && python3 tests/test_restic.py && python3 tests/test_runs.py'
 
       - name: Probecontainer entfernen
         if: always()
