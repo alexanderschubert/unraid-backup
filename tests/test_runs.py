@@ -1,0 +1,134 @@
+"""End-to-End-Test der restic-Läufe mit gefälschtem Unraid-Baum:  python3 tests/test_runs.py (braucht restic)"""
+import json, os, shutil, subprocess, sys, tempfile, time
+root = tempfile.mkdtemp(prefix="ubruns-")
+boot, appdata, system, cfgdir = [os.path.join(root, d) for d in ("boot", "appdata", "system", "cfg")]
+os.environ.update(UB_BOOT=boot, UB_APPDATA=appdata, UB_SYSTEM=system, UB_DOMAINS=os.path.join(root, "domains"),
+                  UB_DEST=os.path.join(root, "dest"), UB_CONFIG_DIR=cfgdir, UB_MOUNT_ROOT=os.path.join(root, "mnt"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
+import engine, resticeng as R
+if not R.binary():
+    print("(restic nicht installiert – Tests übersprungen)"); sys.exit(0)
+import runs, targets as T
+
+def w(p, d):
+    os.makedirs(os.path.dirname(p), exist_ok=True); open(p, "w").write(d)
+w(boot + "/config/ident.cfg", 'NAME="Tower"\n'); w(boot + "/config/Pro.key", "KEY"); w(boot + "/config/plugins/foo.plg", "<plg/>")
+w(boot + "/extra/x.txt", "x"); w(boot + "/bzimage", "x" * 1000); w(boot + "/changes.txt", "# Version 7.0.1 2025-01-01\n")
+w(appdata + "/plex/db.txt", "PLEX" * 1000); w(appdata + "/nextcloud/cfg.php", "NC"); w(appdata + "/plex/cache/c.bin", "c" * 100)
+w(system + "/libvirt/libvirt.img", "IMG")
+fake = os.path.join(root, "fakebin"); os.makedirs(fake); state = os.path.join(root, "dbstate"); os.makedirs(state)
+open(fake + "/docker", "w").write("""#!/bin/sh
+if [ "$1" = "ps" ]; then printf 'pg1\\tpostgres:16\\nweb\\tnginx\\n'; exit 0; fi
+if [ "$1" = "exec" ]; then shift; [ "$1" = "-i" ] && { shift; cat > "%s/restored-$1"; exit 0; }
+  echo "-- PostgreSQL dump"; echo "CREATE TABLE t; -- pg1 daten"; exit 0; fi
+exit 0
+""" % state); os.chmod(fake + "/docker", 0o755)
+os.environ["PATH"] = fake + ":" + os.environ["PATH"]
+runs.configure(cfgdir)
+
+mgr = engine.JobManager()
+def run(fn):
+    j = mgr.start("t", "t", fn)
+    while j.state == "running": time.sleep(0.05)
+    return j
+
+cfg = engine.default_config()
+cfg["stop_containers"] = False; cfg["retention"] = 3; cfg["db_dumps"] = {"enabled": True, "sqlite": False, "skip": []}
+cfg["items"] = [dict(i, exclude=(["./bz*", "./previous"] if i["id"] == "flash" else ["./plex/cache"] if i["id"] == "appdata" else [])) for i in cfg["items"]]
+t1 = {"id": "lokal", "name": "Lokal", "kind": "folder", "enabled": True, "path": os.path.join(root, "ziel1")}
+t2 = {"id": "zweit", "name": "Zweit", "kind": "folder", "enabled": True, "path": os.path.join(root, "ziel2")}
+cfg["targets"] = [t1]
+
+# kein Ziel -> Fehler; Ziel innerhalb der Quelle -> Fehler
+j = run(lambda j: runs.run_backup(j, dict(cfg, targets=[]), ["flash"])); assert j.state == "error" and "Ziel" in j.error
+bad = dict(cfg, targets=[{"id": "x", "name": "X", "kind": "folder", "enabled": True, "path": appdata + "/backups"}])
+j = run(lambda j: runs.run_backup(j, bad, ["appdata"])); assert j.state == "error" and "innerhalb" in j.error, j.error
+
+# erster Lauf, ein Ziel; Passwort entsteht von selbst
+j = run(lambda j: runs.run_backup(j, cfg, ["flash", "appdata", "libvirt"]))
+for l in j.log: print(l["msg"])
+assert j.state == "done", j.error
+assert runs.has_passfile() and oct(os.stat(cfgdir + "/restic.pass").st_mode & 0o777) == "0o600"
+lst = runs.list_runs(cfg)
+assert len(lst) == 1 and lst[0]["target"] == "lokal" and lst[0]["name"].startswith("@lokal/"), lst
+assert sorted(i["id"] for i in lst[0]["items"]) == ["appdata", "flash", "libvirt"] and lst[0]["size"] > 4000 and lst[0]["unraid_version"] == "7.0.1", lst
+name = lst[0]["name"]
+m = runs.load_manifest(cfg, name)
+assert m["engine"] == "restic" and {i["id"] for i in m["items"]} == {"flash", "appdata", "libvirt"}
+assert m["databases"][0]["ok"] and m["databases"][0]["container"] == "pg1", m["databases"]
+assert "plex" in [i for i in m["items"] if i["id"] == "appdata"][0]["dirs"]
+assert "Tower" in runs.load_steckbrief(cfg, name).decode() or b"Steckbrief" in runs.load_steckbrief(cfg, name)
+
+# Wiederherstellen: Flash nur config, Appdata nur plex (ohne Ausschluss), vorhandenes wird umbenannt
+newboot = os.path.join(root, "newboot"); w(newboot + "/config/alt.cfg", "alt")
+newapp = os.path.join(root, "newapp"); w(newapp + "/plex/alt.txt", "alt")
+sel = [{"id": "flash", "target": newboot, "only": ["./config", "./extra"]}, {"id": "appdata", "target": newapp, "only": ["./plex"]}]
+j = run(lambda j: runs.run_restore(j, cfg, name, sel)); assert j.state == "done", j.error
+assert open(newboot + "/config/Pro.key").read() == "KEY" and os.path.exists(newboot + "/extra/x.txt") and not os.path.exists(newboot + "/bzimage")
+assert [d for d in os.listdir(newboot) if d.startswith("config.pre-restore-")]
+assert open(newapp + "/plex/db.txt").read() == "PLEX" * 1000 and not os.path.exists(newapp + "/plex/cache") and not os.path.exists(newapp + "/nextcloud")
+assert [d for d in os.listdir(newapp) if d.startswith("plex.pre-restore-")]
+# alles aus appdata
+full = os.path.join(root, "full")
+j = run(lambda j: runs.run_restore(j, cfg, name, [{"id": "appdata", "target": full, "only": []}])); assert j.state == "done", j.error
+assert os.path.exists(full + "/nextcloud/cfg.php")
+# Fehler: relativer Pfad, unbekanntes Element, Pfad mit ..
+for s_ in ([{"id": "flash", "target": "relativ"}], [{"id": "gibtsnicht", "target": "/x"}], [{"id": "appdata", "target": full, "only": ["../x"]}]):
+    j = run(lambda j: runs.run_restore(j, cfg, name, s_)); assert j.state == "error", s_
+# Datenbank
+j = run(lambda j: runs.run_restore_db(j, cfg, name, "/db/pg1.postgres.sql")); assert j.state == "done", j.error
+assert "pg1 daten" in open(state + "/restored-pg1").read()
+j = run(lambda j: runs.run_restore_db(j, cfg, name, "/db/gibtsnicht.sql")); assert j.state == "error"
+# Prüfen
+j = run(lambda j: runs.run_verify(j, cfg, name)); assert j.state == "done", j.error
+# Namen werden streng geprüft
+for bad_name in ("../etc", "@lokal/../x", "Tower/2026-01-01_000000", "@unbekannt/2026-01-01_000000"):
+    try: runs.parse_name(cfg, bad_name); raise SystemExit("Name akzeptiert: %r" % bad_name)
+    except ValueError: pass
+
+# Notfallschlüssel: erzeugen, zweites Ziel bekommt ihn automatisch, öffnet beide Repositories
+key, errs = runs.create_emergency(cfg)
+assert len(key) == 35 and not errs and runs.emergency_exists()
+try: runs.create_emergency(cfg); raise SystemExit("zweiter Schlüssel ohne rotate")
+except RuntimeError: pass
+cfg["targets"] = [t1, t2]
+time.sleep(1.1)
+j = run(lambda j: runs.run_backup(j, cfg, ["flash"], target_ids=["lokal", "zweit"])); assert j.state == "done", j.error
+runs.invalidate()
+lst = runs.list_runs(cfg)
+assert sorted(r["target"] for r in lst) == ["lokal", "lokal", "zweit"], [(r["target"], r["ts"]) for r in lst]
+em = os.path.join(root, "em"); open(em, "w").write(key)
+for t in (t1, t2):
+    r = R.Repo(T.repo_dir(t), em, cache_dir=os.path.join(root, "c-" + t["id"]))
+    assert r.key_count() == 2 and r.snapshots(), t["id"]
+# nur ein Ziel gewählt
+time.sleep(1.1)
+j = run(lambda j: runs.run_backup(j, cfg, ["flash"], target_ids=["zweit"])); assert j.state == "done"
+runs.invalidate(); assert len([r for r in runs.list_runs(cfg) if r["target"] == "zweit"]) == 2
+
+# Aufbewahrung (3) und Löschen
+for _ in range(4):
+    time.sleep(1.1)
+    j = run(lambda j: runs.run_backup(j, cfg, ["flash"], target_ids=["lokal"])); assert j.state == "done", j.error
+runs.invalidate()
+mine = [r for r in runs.list_runs(cfg) if r["target"] == "lokal"]
+assert len(mine) == 3, [r["ts"] for r in mine]
+j = run(lambda j: None)
+runs.delete_run(cfg, mine[0]["name"]); runs.invalidate()
+assert len([r for r in runs.list_runs(cfg) if r["target"] == "lokal"]) == 2
+
+# Auswahl einzelner Ordner beim Sichern
+j = run(lambda j: runs.run_backup(j, cfg, ["appdata"], {"appdata": ["nextcloud"]}, ["zweit"])); assert j.state == "done", j.error
+runs.invalidate()
+newest = [r for r in runs.list_runs(cfg) if r["target"] == "zweit"][0]["name"]
+m = runs.load_manifest(cfg, newest)
+assert m["items"][0]["include"] == ["nextcloud"]
+out = os.path.join(root, "teil")
+j = run(lambda j: runs.run_restore(j, cfg, newest, [{"id": "appdata", "target": out, "only": []}])); assert j.state == "done", j.error
+assert os.path.exists(out + "/nextcloud/cfg.php") and not os.path.exists(out + "/plex")
+# Ziel nicht erreichbar -> verständlicher Fehler
+j = run(lambda j: runs.run_backup(j, dict(cfg, targets=[{"id": "weg", "name": "Weg", "kind": "smb", "enabled": True, "host": "127.0.0.1", "share": "x", "subpath": "", "user": "", "password": "", "smb_version": ""}]), ["flash"]))
+assert j.state == "error" and "Weg" in j.error, j.error
+
+shutil.rmtree(root)
+print("RUNS-TESTS OK")

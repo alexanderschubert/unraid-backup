@@ -20,8 +20,10 @@ Verschlüsselung: restic (AES-256, Poly1305). **Backup-Passwort** liegt in `/con
 ## Stand
 - [x] `app/resticeng.py`: Repo, Backup (Verzeichnis, Auswahl, Befehls-Ausgabe), Restore, ls, dump, check, Schlüssel, Läufe, Aufbewahrung; getestet mit restic 0.16 und 0.20.
 - [x] Image enthält restic 0.20.0 (festgelegte Prüfsumme).
-- [ ] Ziele (Ordner/USB/SMB/NFS/SFTP/S3) und Konfiguration
-- [ ] Backup/Restore/Verify/Restore-Test über restic, Anbindung an Zeitplan, Benachrichtigung, Ping
+- [x] Ziele Ordner/USB/SMB/NFS: Zielverwaltung in den Einstellungen, Migration des alten Einzelziels, Backup-Passwort, Notfallschlüssel
+- [x] Backup (mehrere Ziele), Wiederherstellen (ganz/einzelne Ordner), Datenbank-Dumps (Backup und Einspielen), Prüfen, Löschen, Aufbewahrung, Zeitplan/Benachrichtigung/Ping
+- [ ] S3 und SFTP als Ziele
+- [ ] Restore-Test für restic-Läufe (vorerst nur `restic check` mit 10 % der Daten)
 - [ ] Rescue-ISO mit restic
 - [ ] neue Oberfläche, Einrichtungsassistent, Notfallschlüssel
 - [ ] OneDrive/Google Drive (rclone)
