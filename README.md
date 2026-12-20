@@ -38,6 +38,21 @@ Rescue-Modus. Alle Backups der Freigabe erscheinen unter *Wiederherstellen*.
   Ports/Pfaden, VMs, Plugins, Lizenzdatei und – wenn `/var/local/emhttp` eingebunden ist – die Platten-Zuordnung
   mit Seriennummern. Aufrufbar über den Knopf *Steckbrief* beim Backup.
 
+## Restore-Test
+
+Eine Prüfsumme zeigt nur, dass eine Datei unverändert ist – nicht, dass sich das Backup wiederherstellen lässt. Der
+**Restore-Test** (Einstellungen → *Restore-Test*, per Zeitplan oder „Jetzt testen“) prüft das neueste (oder ein zufälliges)
+Backup wirklich:
+
+1. SHA-256 jeder Datei,
+2. jedes Archiv wird komplett entschlüsselt/entpackt und gelesen (bei sehr großen Archiven nur die ersten 20.000 Einträge),
+3. zufällige Dateien werden probeweise entpackt und auf Existenz und Größe geprüft (ein RAM-Verzeichnis, danach gelöscht),
+4. Datenbank-Dumps werden gelesen und plausibilisiert, SQLite-Dateien mit `PRAGMA integrity_check`.
+
+Bei Fehlern kommt eine Benachrichtigung; das Ergebnis steht auf der Übersicht. **Verschlüsselte Backups** lassen sich
+zeitgesteuert nur per Prüfsumme testen, weil der Server den privaten Schlüssel nicht kennt. Beim manuellen Test kann der
+Schlüssel für den vollständigen Test angegeben werden (wird nur kurz im RAM gehalten).
+
 ## Ping-Überwachung
 
 Benachrichtigungen melden nur, was passiert ist – wenn der Server aus ist oder der Zeitplan nicht läuft, kommt *nichts*.

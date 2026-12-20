@@ -235,6 +235,9 @@ const PAGES = {
     else if (!d.writable) warns.push(["warn", `Das Backup-Ziel ${d.path} ist nicht beschreibbar (nur Wiederherstellung möglich).`]);
     if (!st.tools.zstd) warns.push(["warn", "zstd ist nicht installiert – es wird gzip verwendet (langsamer, größer)."]);
     if (st.mode !== "rescue" && !st.tools.docker) warns.push(["info", "Docker-Socket nicht eingebunden – Container können nicht automatisch gestoppt werden."]);
+    const rt = st.restore_test;
+    if (rt && !rt.ok) warns.push(["bad", `Der letzte Restore-Test (${fmtAgo(rt.at)}) ist fehlgeschlagen: ${rt.error || "unbekannter Fehler"}`]);
+    else if (rt) warns.push(["info", `Restore-Test ${fmtAgo(rt.at)} bestanden${rt.checksum_only ? " (verschlüsselte Archive nur per Prüfsumme)" : ` – ${rt.archives || 0} Archive gelesen, ${rt.files_sampled || 0} Stichproben entpackt`}.`]);
     const ageH = lb ? (Date.now() - new Date(lb.created)) / 36e5 : null;
     const level = !d.exists || d.error ? "bad" : !lb ? "warn" : ageH > 72 ? "warn" : "ok";
     const heroTxt = {
@@ -482,6 +485,7 @@ const PAGES = {
 
   async settings() {
     const cfg = await get("config");
+    try { S.status = await get("status"); } catch (e) { /* Anzeige des letzten Tests ist optional */ }
     const c = JSON.parse(JSON.stringify(cfg));
     const dayNames = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
     const dest = h("input", { type: "text", value: c.destination, oninput: (e) => { c.destination = e.target.value; } });
@@ -598,6 +602,39 @@ const PAGES = {
           h("span", { class: "muted" }, "Healthchecks: schreibt nur ins Log. Kuma: setzt den Monitor auf „up“.")));
     };
     drawMon();
+    const rtBox = h("div", {});
+    const drawRt = () => {
+      const r = c.restore_test, last = S.status && S.status.restore_test;
+      rtBox.replaceChildren(
+        h("p", { class: "muted", style: "margin-top:0" }, "Eine Prüfsumme sagt nur, dass die Datei unverändert ist – nicht, dass sich das Backup auch wiederherstellen lässt. Der Restore-Test liest das Backup wirklich (Archive komplett, Datenbank-Dumps, SQLite-Integritätsprüfung) und entpackt zufällige Dateien zur Probe. Bei Fehlern kommt eine Benachrichtigung."),
+        sw("Regelmäßig testen", "Prüft automatisch das neueste Backup.", "enabled", r),
+        h("div", { class: "grid", style: "grid-template-columns:repeat(auto-fit,minmax(180px,1fr))" },
+          h("div", { class: "field" }, h("label", { class: "f" }, "Uhrzeit"), h("input", { type: "time", value: r.time, oninput: (e) => { r.time = e.target.value; } })),
+          h("div", { class: "field" }, h("label", { class: "f" }, "Stichproben je Archiv"), h("input", { type: "number", min: 1, max: 100, value: r.sample, oninput: (e) => { r.sample = parseInt(e.target.value || "10", 10); } })),
+          h("div", { class: "field" }, h("label", { class: "f" }, "Welches Backup?"), h("select", { onchange: (e) => { r.which = e.target.value; } },
+            [["latest", "Das neueste"], ["random", "Ein zufälliges (testet auch ältere)"]].map(([v, t]) => h("option", { value: v, selected: r.which === v }, t)))),
+          h("div", { class: "field" }, h("label", { class: "f" }, "Komplett lesen bis (GB)"), h("input", { type: "number", min: 1, value: r.max_deep_gb, oninput: (e) => { r.max_deep_gb = parseInt(e.target.value || "50", 10); } }))),
+        h("div", { class: "field" }, h("label", { class: "f" }, "Wochentage"),
+          h("div", { class: "days" }, dayNames.map((n, d) => h("label", {}, h("input", { type: "checkbox", checked: r.days.includes(d),
+            onchange: (e) => { const x = new Set(r.days); e.target.checked ? x.add(d) : x.delete(d); r.days = [...x].sort(); } }), h("span", {}, n))))),
+        h("div", { class: "muted", style: "font-size:12.5px;margin-bottom:12px" }, "Größere Archive werden nur anhand der ersten 20.000 Einträge gelesen. Verschlüsselte Backups lassen sich zeitgesteuert nur per Prüfsumme testen – den privaten Schlüssel speichert der Server bewusst nicht."),
+        h("div", { class: "row" },
+          h("button", { class: "btn", onclick: () => modal((box, close) => {
+            let key = "";
+            box.append(h("h2", {}, "Restore-Test jetzt starten"),
+              h("p", {}, "Testet das neueste Backup."),
+              h("div", { class: "field" }, h("label", { class: "f" }, "Privater Schlüssel (optional, nur für verschlüsselte Backups – für den vollständigen Test)"),
+                h("textarea", { rows: 3, class: "mono", placeholder: "AGE-SECRET-KEY-1…", oninput: (e) => { key = e.target.value; } })),
+              h("div", { class: "row" }, h("span", { class: "spacer" }), h("button", { class: "btn", onclick: close }, "Abbrechen"),
+                h("button", { class: "btn primary", onclick: guard(async () => {
+                  await api("POST", "restoretest/start", { key: key.trim() || undefined });
+                  key = ""; close(); S.dismissed = null; S.jobOpen = true; S.logNext = 0; S.logLines = []; pollJob();
+                }) }, "Test starten")));
+          }) }, "Jetzt testen"),
+          last ? h("span", { class: "pill " + (last.ok ? "ok" : "bad") }, (last.ok ? "✔ " : "✖ ") + "letzter Test " + fmtAgo(last.at)) : h("span", { class: "muted" }, "noch nie getestet"),
+          last && !last.ok ? h("span", { class: "muted" }, last.error) : null));
+    };
+    drawRt();
     const encBox = h("div", {});
     const saveEnc = guard(async () => {
       S.config = await api("PUT", "config", { encryption: c.encryption });
@@ -697,6 +734,7 @@ const PAGES = {
               onchange: (e) => { const s = new Set(c.schedule.days); e.target.checked ? s.add(d) : s.delete(d); c.schedule.days = [...s].sort(); } }), h("span", {}, n))))))),
       h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Verschlüsselung"), encBox),
       h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Benachrichtigungen"), nBox),
+      h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Restore-Test"), rtBox),
       h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Ping-Überwachung"), mBox),
       h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Quellen"), itemsBox));
   },

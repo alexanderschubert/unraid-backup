@@ -70,6 +70,8 @@ def default_config():
         "stop_vms": False,
         # Datenbank-Dumps (Postgres/MariaDB-Container, optional SQLite-Dateien in Appdata)
         "db_dumps": {"enabled": True, "sqlite": False, "skip": []},
+        # Automatischer Restore-Test (Zeitplan): liest das neueste Backup und entpackt Stichproben
+        "restore_test": {"enabled": False, "time": "05:00", "days": [6], "sample": 10, "which": "latest", "max_deep_gb": 50},
         # Ping-Überwachung: Healthchecks.io / Uptime Kuma melden, wenn ein geplantes Backup ausbleibt
         "monitor": {"enabled": False, "type": "healthchecks", "url": ""},
         "notify": {"on_success": True, "on_error": True, "targets": []},
@@ -1024,3 +1026,269 @@ def run_verify(job, cfg, name):
     if bad:
         raise RuntimeError("%d Archiv(e) fehlerhaft." % bad)
     job.say("Alle Archive sind intakt.")
+
+
+# --------------------------------------------------------------------------
+# Restore-Test: Backup wirklich lesen, nicht nur die Prüfsumme bilden
+# --------------------------------------------------------------------------
+LS_RE = re.compile(r"^(\S{10})\s+\S+\s+(\d+)\s+\d{4}-\d\d-\d\d\s+\d\d:\d\d(?::\d\d)?\s(.*)$")
+MAX_SAMPLE_BYTES = 64 << 20
+
+
+def _sha256_of(job, path, cb=None):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(CHUNK), b""):
+            job.check()
+            h.update(chunk)
+            if cb:
+                cb(len(chunk))
+    return h.hexdigest()
+
+
+def _stream_stages(job, path, keyfile, encrypted, errf):
+    """Datei -> [age -d] -> [Dekompression]. Gibt (stdout_der_letzten_stufe, procs) zurück."""
+    src = open(path, "rb")
+    prev, procs = src, []
+    if encrypted:
+        p = job.track(subprocess.Popen(["age", "-d", "-i", keyfile], stdin=prev, stdout=subprocess.PIPE, stderr=errf))
+        prev.close()
+        prev, procs = p.stdout, procs + [p]
+    dc = decompressor(path)
+    if dc:
+        p = job.track(subprocess.Popen(dc, stdin=prev, stdout=subprocess.PIPE, stderr=errf))
+        prev.close()
+        prev, procs = p.stdout, procs + [p]
+    return prev, procs
+
+
+def _test_tar(job, path, keyfile, encrypted, stored, sample_n, max_deep):
+    """Liest das ganze Archiv (bei sehr großen die ersten Einträge) und entpackt Stichproben.
+    -> dict(entries, sampled, partial)"""
+    import random
+    limit = None if stored <= max_deep else 20000
+    errf = tempfile.TemporaryFile()
+    verbose = TAR_GNU
+    out, procs = _stream_stages(job, path, keyfile, encrypted, errf)
+    lst = job.track(subprocess.Popen(["tar", "-tvf" if verbose else "-tf", "-"] + (["--utc"] if verbose else []),
+                                     stdin=out, stdout=subprocess.PIPE, stderr=errf))
+    out.close()
+    entries, seen, sample = 0, 0, []
+    cut = False
+    for raw_line in iter(lst.stdout.readline, b""):
+        job.check()
+        line = raw_line.decode("utf-8", "replace").rstrip("\n")
+        entries += 1
+        name, size = line, None
+        if verbose:
+            m = LS_RE.match(line)
+            if not m or m.group(1)[0] != "-":
+                name = None
+            else:
+                name, size = m.group(3), int(m.group(2))
+                if size > MAX_SAMPLE_BYTES:
+                    name = None
+        elif line.endswith("/"):
+            name = None
+        if name:
+            seen += 1
+            if len(sample) < sample_n:
+                sample.append((name, size))
+            else:
+                j = random.randrange(seen)
+                if j < sample_n:
+                    sample[j] = (name, size)
+        if limit and entries >= limit:
+            cut = True
+            break
+    if cut:
+        for p in [lst] + procs:
+            try:
+                p.kill()
+            except OSError:
+                pass
+    lst.stdout.close()
+    for p in [lst] + procs:
+        p.wait()
+    if not cut:
+        bad = [p.returncode for p in [lst] + procs if p.returncode != 0]
+        if bad:
+            errf.seek(0)
+            msg = errf.read().decode("utf-8", "replace").strip().splitlines()
+            raise RuntimeError("Archiv nicht lesbar (Codes %s): %s" % (bad, msg[0] if msg else "unbekannter Fehler"))
+    errf.close()
+    if entries == 0:
+        raise RuntimeError("Archiv ist leer")
+
+    extracted = 0
+    if sample:
+        tmp = tempfile.mkdtemp(prefix="ubtest-", dir="/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None)
+        try:
+            lf = os.path.join(tmp, "list.txt")
+            with open(lf, "w", encoding="utf-8", errors="surrogateescape") as f:
+                f.write("\n".join(n for n, _ in sample) + "\n")
+            xdir = os.path.join(tmp, "x")
+            os.makedirs(xdir)
+            errf = tempfile.TemporaryFile()
+            out, procs = _stream_stages(job, path, keyfile, encrypted, errf)
+            cmd = ["tar", "-xf", "-", "-C", xdir, "-T", lf] + (["--no-wildcards", "--occurrence=1"] if TAR_GNU else [])
+            x = job.track(subprocess.Popen(cmd, stdin=out, stdout=subprocess.DEVNULL, stderr=errf))
+            out.close()
+            x.wait()
+            for p in procs:
+                if x.returncode == 0:
+                    p.wait()
+                else:
+                    p.kill()
+                    p.wait()
+            if x.returncode != 0:
+                errf.seek(0)
+                msg = errf.read().decode("utf-8", "replace").strip().splitlines()
+                raise RuntimeError("Entpacken der Stichprobe fehlgeschlagen: %s" % (msg[0] if msg else x.returncode))
+            for name, size in sample:
+                rel = name[2:] if name.startswith("./") else name
+                p_ = os.path.join(xdir, rel)
+                if not os.path.isfile(p_):
+                    raise RuntimeError("Stichprobe fehlt nach dem Entpacken: %s" % name)
+                if size is not None and os.path.getsize(p_) != size:
+                    raise RuntimeError("Stichprobe hat falsche Größe (%d statt %d Bytes): %s" % (os.path.getsize(p_), size, name))
+                extracted += 1
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    return {"entries": entries, "sampled": extracted, "partial": cut}
+
+
+def _test_db(job, entry, bdir, keyfile):
+    path = os.path.join(bdir, entry["file"])
+    errf = tempfile.TemporaryFile()
+    out, procs = _stream_stages(job, path, keyfile, bool(entry.get("encrypted")), errf)
+    head, size = b"", 0
+    tmpf = None
+    try:
+        if entry.get("kind") == "sqlite":
+            fd, tmpf = tempfile.mkstemp(prefix="ubtest-", suffix=".db")
+            os.close(fd)
+        with open(tmpf, "wb") if tmpf else open(os.devnull, "wb") as sink:
+            for chunk in iter(lambda: out.read(CHUNK), b""):
+                job.check()
+                if len(head) < 4096:
+                    head += chunk[:4096 - len(head)]
+                size += len(chunk)
+                sink.write(chunk)
+        for p in procs:
+            p.wait()
+        if any(p.returncode != 0 for p in procs):
+            errf.seek(0)
+            msg = errf.read().decode("utf-8", "replace").strip().splitlines()
+            raise RuntimeError("nicht lesbar: %s" % (msg[0] if msg else "Fehler beim Entschlüsseln/Entpacken"))
+        if size == 0:
+            raise RuntimeError("Dump ist leer")
+        if entry.get("kind") == "sqlite":
+            if not head.startswith(b"SQLite format 3\x00"):
+                raise RuntimeError("keine SQLite-Datenbank")
+            if which("sqlite3"):
+                r = subprocess.run(["sqlite3", tmpf, "PRAGMA integrity_check"], capture_output=True, text=True, timeout=1800)
+                if r.stdout.strip() != "ok":
+                    raise RuntimeError("SQLite-Prüfung: %s" % (r.stdout.strip() or r.stderr.strip())[:200])
+        elif b"dump" not in head.lower():
+            raise RuntimeError("sieht nicht wie ein SQL-Dump aus")
+    finally:
+        errf.close()
+        if tmpf:
+            try:
+                os.unlink(tmpf)
+            except OSError:
+                pass
+    return {"bytes": size}
+
+
+def run_restore_test(job, cfg, name=None, key_text=None):
+    """Prüft ein Backup (Standard: das neueste dieses Rechners):
+    1. SHA-256 jeder Datei, 2. Archive komplett lesen, 3. Stichproben entpacken und Größe prüfen,
+    4. Datenbank-Dumps lesen (SQLite: integrity_check).
+    Verschlüsselte Backups lassen sich ohne privaten Schlüssel nur per Prüfsumme testen."""
+    rt = cfg.get("restore_test") or {}
+    sample_n = max(1, min(100, int(rt.get("sample", 10) or 10)))
+    max_deep = max(1, int(rt.get("max_deep_gb", 50) or 50)) << 30
+    if not name:
+        mine = [b for b in list_backups(cfg) if b["host"] == hostname()] or list_backups(cfg)
+        if not mine:
+            raise RuntimeError("Es gibt noch kein Backup zum Testen.")
+        if rt.get("which") == "random" and len(mine) > 1:
+            import random
+            name = random.choice(mine)["name"]
+        else:
+            name = mine[0]["name"]
+    bdir = resolve_backup(cfg, name)
+    manifest = load_manifest(cfg, name)
+    work = [("archiv", i) for i in manifest["items"]] + [("db", d) for d in manifest.get("databases", []) if d.get("ok")]
+    failed_dbs = [d for d in manifest.get("databases", []) if not d.get("ok")]
+    job.say("Teste Backup %s (%d Archive, %d Datenbank-Dumps)" % (name, len(manifest["items"]), len(work) - len(manifest["items"])))
+    keyfile = None
+    if key_text and "AGE-SECRET-KEY-" in key_text:
+        base_dir = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
+        fd, keyfile = tempfile.mkstemp(prefix="ubkey-", dir=base_dir)
+        with os.fdopen(fd, "w") as kf:
+            kf.write(key_text.strip() + "\n")
+        os.chmod(keyfile, 0o600)
+    grand = sum(e.get("bytes_stored", 0) for _, e in work) or 1
+    job.report(0, grand)
+    done = 0
+    problems, summary = [], {"backup": name, "archives": 0, "dumps": 0, "checksum_only": 0, "files_sampled": 0, "entries": 0}
+    try:
+        for kind, e in work:
+            job.check()
+            label = e["id"] if kind == "archiv" else e["file"]
+            job.step = "Teste %s" % label
+            path = os.path.join(bdir, e["file"])
+            if not os.path.isfile(path):
+                problems.append("%s: Datei fehlt" % label)
+                job.say("%s: Datei fehlt!" % label, "error")
+                continue
+            try:
+                acc = [done]
+
+                def tick(n, acc=acc):
+                    acc[0] += n
+                    job.report(min(acc[0], grand), grand)
+                got = _sha256_of(job, path, tick)
+                if e.get("sha256") and got != e["sha256"]:
+                    raise RuntimeError("Prüfsumme stimmt nicht")
+                if e.get("encrypted") and not keyfile:
+                    summary["checksum_only"] += 1
+                    job.say("%s: Prüfsumme OK (verschlüsselt – Inhalt ohne privaten Schlüssel nicht prüfbar)" % label, "warn")
+                else:
+                    if e.get("encrypted") and not check_key(keyfile, path):
+                        raise RuntimeError("Der Schlüssel passt nicht zu diesem Backup")
+                    if kind == "archiv":
+                        r = _test_tar(job, path, keyfile, bool(e.get("encrypted")), e.get("bytes_stored", 0), sample_n, max_deep)
+                        summary["archives"] += 1
+                        summary["files_sampled"] += r["sampled"]
+                        summary["entries"] += r["entries"]
+                        job.say("%s: OK – %d Einträge gelesen%s, %d Stichproben entpackt" % (
+                            label, r["entries"], " (nur die ersten, Archiv sehr groß)" if r["partial"] else "", r["sampled"]))
+                    else:
+                        _test_db(job, e, bdir, keyfile)
+                        summary["dumps"] += 1
+                        job.say("%s: OK – Dump lesbar" % label)
+            except Cancelled:
+                raise
+            except Exception as ex:  # noqa
+                problems.append("%s: %s" % (label, ex))
+                job.say("%s: FEHLER – %s" % (label, ex), "error")
+            done += e.get("bytes_stored", 0)
+            job.report(done, grand)
+    finally:
+        if keyfile:
+            try:
+                os.unlink(keyfile)
+            except OSError:
+                pass
+    for d in failed_dbs:
+        job.say("Hinweis: Beim Backup schlug der Dump von %s fehl: %s" % (d.get("container") or d.get("source"), d.get("error")), "warn")
+    summary["problems"] = problems
+    job.result = summary
+    if problems:
+        raise RuntimeError("Restore-Test fehlgeschlagen: %s" % "; ".join(problems[:3]) + (" …" if len(problems) > 3 else ""))
+    job.say("Restore-Test bestanden.%s" % (
+        "" if not summary["checksum_only"] else " (%d verschlüsselte Datei(en) nur per Prüfsumme)" % summary["checksum_only"]))

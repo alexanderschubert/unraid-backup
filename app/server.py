@@ -42,7 +42,7 @@ def load_config():
     try:
         with open(CONFIG_FILE) as f:
             saved = json.load(f)
-        for k in ("destination", "compression", "retention", "stop_containers", "stop_vms", "schedule", "notify", "encryption", "db_dumps", "monitor"):
+        for k in ("destination", "compression", "retention", "stop_containers", "stop_vms", "schedule", "notify", "encryption", "db_dumps", "monitor", "restore_test"):
             if k in saved:
                 cfg[k] = saved[k]
         if isinstance(saved.get("share"), dict):
@@ -115,6 +115,14 @@ def sanitize_config(c):
     if isinstance(dbd, dict):
         cfg["db_dumps"] = {"enabled": bool(dbd.get("enabled")), "sqlite": bool(dbd.get("sqlite")),
                            "skip": [n for n in dbd.get("skip", []) if isinstance(n, str) and re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$", n)][:50]}
+    rt = c.get("restore_test")
+    if isinstance(rt, dict) and re.match(r"^\d{2}:\d{2}$", str(rt.get("time", ""))):
+        cfg["restore_test"] = {
+            "enabled": bool(rt.get("enabled")), "time": rt["time"],
+            "days": [d for d in rt.get("days", []) if d in range(7)],
+            "sample": rt["sample"] if isinstance(rt.get("sample"), int) and 1 <= rt["sample"] <= 100 else 10,
+            "which": rt.get("which") if rt.get("which") in ("latest", "random") else "latest",
+            "max_deep_gb": rt["max_deep_gb"] if isinstance(rt.get("max_deep_gb"), int) and 1 <= rt["max_deep_gb"] <= 100000 else 50}
     mo = c.get("monitor")
     if isinstance(mo, dict):
         old = cfg.get("monitor", {})
@@ -185,6 +193,11 @@ def on_job_started(job):
 
 
 def on_job_finished(job):
+    if job.kind == "restoretest" and job.state in ("done", "error"):
+        st = load_state()
+        st["restore_test"] = {"at": datetime.datetime.now().isoformat(timespec="seconds"), "ok": job.state == "done",
+                              "error": job.error, **(job.result or {})}
+        save_json(STATE_FILE, st)
     if job.kind == "backup" and job.state in ("done", "error", "cancelled"):
         if job.state == "done":
             res = job.result or {}
@@ -199,7 +212,7 @@ def on_job_finished(job):
     if (job.state == "done" and not n.get("on_success")) or (job.state == "error" and not n.get("on_error")):
         return
     host = engine.hostname()
-    what = {"backup": "Backup", "restore": "Wiederherstellung", "verify": "Prüfung"}.get(job.kind, job.title)
+    what = {"backup": "Backup", "restore": "Wiederherstellung", "verify": "Prüfung", "restoretest": "Restore-Test"}.get(job.kind, job.title)
     dur = engine.human_dur((job.finished or time.time()) - job.started)
     if job.state == "done":
         title = "✅ %s erfolgreich – %s" % (what, host)
@@ -237,11 +250,28 @@ def next_run(cfg, now=None):
     return None
 
 
+def restore_test_due(cfg, now):
+    rt = cfg.get("restore_test") or {}
+    return bool(rt.get("enabled") and rt.get("days") and now.strftime("%H:%M") == rt.get("time") and now.weekday() in rt["days"])
+
+
 def scheduler_loop():
     while True:
         time.sleep(20)
         try:
             cfg = load_config()
+            now = datetime.datetime.now()
+            if restore_test_due(cfg, now):
+                key = now.strftime("%Y-%m-%d %H:%M")
+                st = load_state()
+                if st.get("last_restore_test_run") != key:
+                    st["last_restore_test_run"] = key
+                    save_json(STATE_FILE, st)
+                    ecfg = effective(cfg)
+                    try:
+                        JOBS.start("restoretest", "Geplanter Restore-Test", lambda j, c=ecfg: engine.run_restore_test(j, c))
+                    except engine.Busy:
+                        pass
             s = cfg["schedule"]
             if not s.get("enabled"):
                 continue
@@ -653,6 +683,15 @@ class Handler(BaseHTTPRequestHandler):
             job = JOBS.start("restore", "Datenbank-Wiederherstellung",
                              lambda j: engine.run_restore_db(j, cfg, name, file, key, target))
             return self._send(200, job.snapshot())
+        if path == "restoretest/start" and method == "POST":
+            name = body.get("backup") or None
+            if name:
+                engine.resolve_backup(cfg, name)
+            key = body.get("key") if isinstance(body.get("key"), str) else None
+            if key and "AGE-SECRET-KEY-" in key and not engine.which("age"):
+                raise ValueError("'age' ist nicht installiert")
+            job = JOBS.start("restoretest", "Restore-Test", lambda j: engine.run_restore_test(j, cfg, name, key))
+            return self._send(200, job.snapshot())
         if path == "verify/start" and method == "POST":
             name = body["backup"]
             engine.resolve_backup(cfg, name)
@@ -710,6 +749,7 @@ class Handler(BaseHTTPRequestHandler):
             "encryption": cfg.get("encryption", {}).get("enabled", False),
             "gnu_tar": engine.TAR_GNU, "auth": bool(PASSWORD),
             "last_speed": load_state().get("last_speed"),
+            "restore_test": load_state().get("restore_test"),
         }
 
 
