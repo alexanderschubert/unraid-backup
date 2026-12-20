@@ -27,3 +27,6 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/p:ro" alpine:3.20 sh -c \
             'apk add --no-cache python3 tar age zstd gzip sqlite restic rclone openssh-server openssh-client shadow util-linux cifs-utils >/dev/null && cp -r /p /w && cd /w && python3 tests/test_engine.py && python3 tests/test_restic.py && python3 tests/test_runs.py && python3 tests/test_remote.py && python3 tests/test_history.py && python3 tests/test_sources.py && python3 tests/test_notify.py'
+
+      - name: Quellen-Einstellungen
+        run: python3 tests/test_items.py

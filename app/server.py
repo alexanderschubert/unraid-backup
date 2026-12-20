@@ -188,17 +188,27 @@ def sanitize_config(c):
                            "days": [d for d in s.get("days", []) if d in range(7)]}
     if isinstance(c.get("items"), list):
         items = []
+        known = {i["id"]: i for i in engine.default_items()}
         for it in c["items"]:
             if not isinstance(it, dict) or not re.match(r"^[a-z0-9_-]{1,32}$", str(it.get("id", ""))):
                 continue
-            if not str(it.get("path", "")).startswith("/"):
-                continue
+            base = known.get(it["id"])
+            path = str(it.get("path", "")).strip()
+            if base:
+                # Eingebaute Quellen: Name, Hinweis und Sparse-Verhalten sind fest; nur Pfad (nie leer), Ausschlüsse und "aktiv" sind änderbar
+                if not path.startswith("/") or path.rstrip("/") == "":
+                    path = base["path"]
+                label, hint, sparse, builtin = base["label"], base["hint"], base["sparse"], True
+            else:
+                if not path.startswith("/") or path.rstrip("/") == "" or path.startswith(("/proc", "/sys", "/dev")):
+                    continue                                     # eigene Ordner brauchen einen sinnvollen absoluten Pfad
+                label = str(it.get("label") or "").strip()[:100] or "Eigener Ordner"
+                hint, sparse, builtin = str(it.get("hint", ""))[:200], bool(it.get("sparse")), False
             items.append({
-                "id": it["id"], "label": str(it.get("label") or it["id"])[:100],
-                "path": it["path"].rstrip("/") or "/", "enabled": bool(it.get("enabled")),
-                "sparse": bool(it.get("sparse")), "builtin": bool(it.get("builtin")),
-                "exclude": [str(x) for x in it.get("exclude", []) if str(x).strip()][:50],
-                "hint": str(it.get("hint", ""))[:200],
+                "id": it["id"], "label": label, "path": path.rstrip("/") or "/", "enabled": bool(it.get("enabled")),
+                "sparse": sparse, "builtin": builtin,
+                "exclude": [str(x).strip() for x in it.get("exclude", []) if str(x).strip()][:50],
+                "hint": hint,
             })
         if items:
             cfg["items"] = items
