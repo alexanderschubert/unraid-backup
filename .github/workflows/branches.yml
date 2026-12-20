@@ -1,0 +1,28 @@
+# Löscht den Branch eines gemergten Pull Requests – außer main und dev.
+# Ersetzt die GitHub-Einstellung "Automatically delete head branches",
+# die beim Merge von dev nach main auch dev löschen würde.
+name: Branches aufräumen
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: write
+
+jobs:
+  loeschen:
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref != 'main' &&
+      github.event.pull_request.head.ref != 'dev'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Branch löschen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${BRANCH}" \
+            && echo "Branch ${BRANCH} gelöscht." || echo "Branch ${BRANCH} war schon weg."
