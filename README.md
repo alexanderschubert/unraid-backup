@@ -45,7 +45,7 @@ Geplant: OneDrive, Google Drive (siehe `docs/RESTIC.md`).
 
 ## Weitere Funktionen
 
-- **Benachrichtigungen:** ntfy, Telegram, Discord, Webhook oder E-Mail (SMTP) – bei Erfolg und/oder Fehler,
+- **Benachrichtigungen:** ntfy, Gotify, Telegram, Discord, Webhook oder E-Mail (SMTP) – bei Erfolg und/oder Fehler,
   mit Testknopf. Einstellbar unter *Einstellungen → Benachrichtigungen*.
 - **Einzelne Ordner wiederherstellen:** Bei jedem Backup lässt sich unter *Wiederherstellen* ein einzelner
   Container-Ordner zurückholen. Ein vorhandener Ordner wird vorher in `<name>.pre-restore-…` umbenannt.
@@ -116,6 +116,15 @@ authentifiziert – Manipulationen werden erkannt). Einrichtung unter *Einstellu
 - **Verlust des privaten Schlüssels = Datenverlust.** Es gibt keine Hintertür.
 - Ohne dieses Programm: `age -d -i schluessel.txt appdata.tar.zst.age | tar --zstd -xpf - -C /ziel`
 - Dateinamen, Inventar und Steckbrief bleiben lesbar; nur der Inhalt der Archive ist verschlüsselt.
+
+## USB-Stick oder interne Boot-Platte
+
+Unraid läuft entweder vom **USB-Stick** oder (ab 7.3) von einer **internen Boot-Platte** (NVMe/SSD, ZFS). Beides wird gesichert:
+Die Quelle „Unraid-Boot“ ist `/boot` (mit `config/`: Lizenz, Plugins, Docker-Vorlagen, Einstellungen); das Programm erkennt die Art
+selbst und zeigt sie bei der Quelle an. Beim **Wiederherstellen** gilt: Eine interne Boot-Platte lässt sich aus dem Rescue-System nicht
+direkt beschreiben. Die Konfiguration kommt auf einen **temporären Stick** (mit dem Unraid USB Creator erstellt); davon booten und in
+Unraid unter *Einstellungen → Onboarding-Assistent* wieder auf die interne Boot-Platte umstellen (laut
+[Unraid-Dokumentation](https://docs.unraid.net/unraid-os/getting-started/set-up-unraid/internal-boot-faq/)). Die Lizenz bleibt erhalten.
 
 ## Zwei Betriebsarten
 

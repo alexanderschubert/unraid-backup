@@ -2,6 +2,9 @@
 /* Unraid Backup – Frontend (vanilla JS, keine externen Abhängigkeiten, läuft offline) */
 
 const $ = (s, r = document) => r.querySelector(s);
+// replaceChildren kennt weder Listen noch null – hier einmal für die ganze Oberfläche behoben
+const _replaceChildren = Element.prototype.replaceChildren;
+Element.prototype.replaceChildren = function (...kids) { return _replaceChildren.apply(this, kids.flat(Infinity).filter((k) => k != null && k !== false)); };
 const h = (tag, props, ...kids) => {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(props || {})) {
@@ -203,8 +206,8 @@ function pickFolder(start, onPick) {
       const d = await get("fs?path=" + encodeURIComponent(p));
       cur.textContent = d.path;
       list.replaceChildren(
-        d.path !== "/" ? h("div", { onclick: () => load(d.parent) }, "↩ ..") : null,
-        d.dirs.map((n) => h("div", { onclick: () => load((d.path === "/" ? "" : d.path) + "/" + n) }, "📁 " + n)));
+        ...(d.path !== "/" ? [h("div", { onclick: () => load(d.parent) }, "↩ ..")] : []),
+        ...d.dirs.map((n) => h("div", { onclick: () => load((d.path === "/" ? "" : d.path) + "/" + n) }, "📁 " + n)));
       cur.dataset.path = d.path;
     });
     load(start || "/");
@@ -224,8 +227,8 @@ function pickFolder(start, onPick) {
 const stat = (title, value, sub, extra, ic) =>
   h("div", { class: "card stat" }, ic ? h("div", { class: "ico" }, icon(ic)) : null, h("h3", {}, title), h("div", { class: "v" }, value), h("div", { class: "s" }, sub), extra);
 
-async function startBackup(ids, selection, targets) {
-  const body = ids ? { items: ids, selection: selection || {} } : {};
+async function startBackup(ids, selection, targets, remember) {
+  const body = ids ? { items: ids, selection: selection || {}, remember: !!remember } : {};
   if (targets && targets.length) body.targets = targets;
   await api("POST", "backup/start", body);
   S.dismissed = null; S.jobOpen = true; S.logNext = 0; S.logLines = [];
@@ -243,6 +246,7 @@ const PAGES = {
     else if (d.error) warns.push(["bad", `Die Netzwerk-Freigabe ${d.share} ist nicht erreichbar: ${d.error}`]);
     else if (!d.share && !d.exists) warns.push(["bad", `Das Backup-Ziel ${d.path} existiert nicht. Bitte unter „Einstellungen“ eine Freigabe oder einen Ordner wählen.`]);
     else if (!d.writable) warns.push(["warn", `Das Backup-Ziel ${d.path} ist nicht beschreibbar (nur Wiederherstellung möglich).`]);
+    if (st.boot && !st.boot.config && st.mode !== "rescue") warns.push(["warn", "Der Ordner /boot/config wurde nicht gefunden. Ist /boot in den Container eingebunden? Ohne ihn wird die Unraid-Konfiguration (Lizenz, Plugins, Einstellungen) nicht gesichert."]);
     if (!st.tools.restic) warns.push(["bad", "restic ist nicht installiert – neue Backups und deren Wiederherstellung sind nicht möglich. (Im Rescue-ISO erst ab dem nächsten Release enthalten.)"]);
     if (st.mode !== "rescue" && !st.tools.docker) warns.push(["info", "Docker-Socket nicht eingebunden – Container können nicht automatisch gestoppt werden."]);
     const rt = st.restore_test;
@@ -292,10 +296,30 @@ const PAGES = {
   },
 
   async backup() {
-    const [items, st] = await Promise.all([get("items?children=1"), get("status")]);
+    const [items, st, src, cfgNow] = await Promise.all([get("items?children=1"), get("status"),
+      get("sources").catch(() => ({ containers: [], vms: [] })), get("config")]);
+    const excl = cfgNow.exclude_dirs || {};
+    // Container bzw. VMs -> ihre Ordner in appdata bzw. domains
+    const groupsFor = (it) => {
+      const cat = it.id === "appdata" ? src.containers : it.id === "domains" ? src.vms : null;
+      if (!cat || !cat.length) return null;
+      const names = new Set((it.children || []).map((c) => c.name)), used = new Set();
+      const groups = cat.filter((x) => x.dirs.some((d) => names.has(d))).map((x) => {
+        x.dirs.forEach((d) => used.add(d));
+        return { title: x.name, sub: x.image || "", state: x.state, dirs: x.dirs.filter((d) => names.has(d)), other: x.other || [] };
+      });
+      const orphan = [...names].filter((n) => !used.has(n));
+      if (orphan.length) groups.push({ title: it.id === "appdata" ? "Weitere Ordner (gehören zu keinem Container)" : "Weitere Ordner (gehören zu keiner VM)", dirs: orphan, orphan: true, other: [] });
+      const noData = cat.filter((x) => !x.dirs.some((d) => names.has(d)));
+      return { groups, noData };
+    };
     const model = new Map();     // id -> {on, kids:Set, it}
     for (const it of items) {
-      model.set(it.id, { it, on: !!(it.enabled && it.exists), kids: new Set((it.children || []).map((c) => c.name)), open: false });
+      const ex = new Set(excl[it.id] || []);
+      const m = { it, on: !!(it.enabled && it.exists), kids: new Set((it.children || []).map((c) => c.name).filter((n) => !ex.has(n))), open: false };
+      m.grp = groupsFor(it);
+      m.open = !!m.grp;
+      model.set(it.id, m);
     }
     let filter = "";
     const sizeCells = new Map(); // key -> [elements]
@@ -323,8 +347,9 @@ const PAGES = {
       if (!ids.length) return toast("Nichts ausgewählt", true);
       const tg = (st.targets || []).filter((t) => pickedTargets.has(t.id));
       if ((st.targets || []).length && !tg.length) return toast("Kein Ziel ausgewählt", true);
-      await startBackup(ids, selection, tg.map((t) => t.id));
+      await startBackup(ids, selection, tg.map((t) => t.id), remember.checked);
     }) }, icon("save"), "Backup starten");
+    const remember = h("input", { type: "checkbox", checked: true });
     const pickedTargets = new Set((st.targets || []).map((t) => t.id));
     const targetPick = (st.targets || []).length > 1 ? h("div", { class: "card", style: "margin-bottom:16px" },
       h("h2", {}, "Wohin sichern?"),
@@ -355,6 +380,29 @@ const PAGES = {
       };
       const list = h("div", { class: "kids" + (m.open ? "" : " hidden") });
       const drawKids = () => {
+        if (m.grp) {
+          const fl = filter;
+          const rows = m.grp.groups.filter((g) => !fl || g.title.toLowerCase().includes(fl) || g.dirs.some((d) => d.toLowerCase().includes(fl))).map((g) => {
+            const all = g.dirs.every((d) => m.kids.has(d)), some = g.dirs.some((d) => m.kids.has(d));
+            const k = h("input", { type: "checkbox", checked: all });
+            k.indeterminate = some && !all;
+            k.addEventListener("change", () => {
+              g.dirs.forEach((d) => (k.checked ? m.kids.add(d) : m.kids.delete(d)));
+              if (m.kids.size && !m.on) m.on = true;
+              sync(); drawKids(); drawSummary();
+            });
+            let total = 0, unknown = false;
+            for (const d of g.dirs) { const v = childSize(it, d); if (v == null) unknown = true; else total += v; }
+            return h("label", { class: "kid" }, k,
+              h("span", { class: "nm" }, g.title, g.state ? h("span", { class: "pill " + (g.state === "running" ? "ok" : ""), style: "margin-left:8px" }, g.state === "running" ? "läuft" : g.state === "exited" || g.state === "shut off" ? "aus" : g.state) : null,
+                h("span", { class: "muted", style: "display:block;font-size:12.5px;font-weight:400" }, [g.sub, g.dirs.length ? "Ordner: " + g.dirs.join(", ") : "", g.other.length ? "weitere Daten (nicht enthalten): " + g.other.join(", ") : ""].filter(Boolean).join(" · "))),
+              h("span", { class: "sz" }, (unknown ? "≥ " : "") + fmtBytes(total)));
+          });
+          const extra = m.grp.noData.length ? [h("div", { class: "muted", style: "padding:10px 14px;font-size:12.5px" },
+            `Ohne eigene Daten in ${it.id}: ${m.grp.noData.map((x) => x.name).join(", ")} – werden über ihre Docker-Vorlage wiederhergestellt.`)] : [];
+          list.replaceChildren(...rows, ...extra);
+          return;
+        }
         list.replaceChildren(...ch.filter((c) => !filter || c.name.toLowerCase().includes(filter)).map((c) => {
           const k = h("input", { type: "checkbox", checked: m.kids.has(c.name), onchange: (e) => {
             e.target.checked ? m.kids.add(c.name) : m.kids.delete(c.name);
@@ -372,14 +420,17 @@ const PAGES = {
       m.list = list;
       m.redraw = () => { drawKids(); };
       sync(); drawKids();
+      const unit = m.grp ? (it.id === "appdata" ? "Container" : "VMs") : "Ordner";
+      const cnt = m.grp ? m.grp.groups.length : ch.length;
       const toggle = ch.length ? h("button", { class: "btn sm", onclick: (e) => {
         m.open = !m.open; list.classList.toggle("hidden", !m.open);
-        e.target.textContent = m.open ? "Ordner ausblenden" : `${ch.length} Ordner anzeigen`;
-      } }, m.open ? "Ordner ausblenden" : `${ch.length} Ordner anzeigen`) : null;
+        e.target.textContent = m.open ? `${unit} ausblenden` : `${cnt} ${unit} anzeigen`;
+      } }, m.open ? `${unit} ausblenden` : `${cnt} ${unit} anzeigen`) : null;
       return h("div", { class: "card src" + (it.exists ? "" : " off") },
         h("div", { class: "srchead" }, cb,
           h("div", { class: "grow" }, h("b", {}, it.label), h("div", { class: "muted" }, it.hint),
-            h("div", {}, h("code", {}, it.path), it.exists ? null : h("span", { class: "pill warn", style: "margin-left:8px" }, "nicht gefunden"))),
+            h("div", {}, h("code", {}, it.path), it.exists ? null : h("span", { class: "pill warn", style: "margin-left:8px" }, "nicht gefunden"),
+              it.id === "flash" && st.boot && st.boot.kind !== "unknown" ? h("span", { class: "pill", style: "margin-left:8px" }, st.boot.kind === "usb" ? "USB-Stick" : "Interne Boot-Platte (" + (st.boot.fstype || "").toUpperCase() + ")") : null)),
           h("div", { class: "right" }, reg(it.id, h("div", { class: "big" }, it.exists ? sizeText(it.size) : "–")), toggle)),
         list);
     };
@@ -404,11 +455,12 @@ const PAGES = {
           }
         }
         drawSummary();
+        for (const m of model.values()) if (m.grp && m.redraw) m.redraw();
         if (!pending) clearInterval(timer);
       } catch (e) { /* kurz weg */ }
     }, 2000);
 
-    const search = h("input", { type: "text", placeholder: "Ordner filtern …", style: "max-width:240px", oninput: (e) => {
+    const search = h("input", { type: "text", placeholder: "Container / Ordner filtern …", style: "max-width:240px", oninput: (e) => {
       filter = e.target.value.trim().toLowerCase();
       for (const m of model.values()) {
         if (filter && m.it.children?.length) m.open = true;
@@ -417,9 +469,10 @@ const PAGES = {
       }
     } });
     return h("div", {},
-      h("div", { class: "head" }, h("div", {}, h("h1", {}, "Sichern"), h("p", {}, "Wähle aus, was ins Backup soll. Ordner lassen sich einzeln abwählen.")), search),
+      h("div", { class: "head" }, h("div", {}, h("h1", {}, "Sichern"), h("p", {}, "Wähle aus, was ins Backup soll – Container und VMs lassen sich einzeln abwählen.")), search),
       targetPick,
       cards,
+      h("label", { class: "switch", style: "margin:14px 2px" }, remember, h("div", {}, "Auswahl für automatische Backups merken", h("small", {}, "Abgewählte Container, VMs und Ordner bleiben abgewählt – neue sind automatisch dabei."))),
       h("div", { class: "card sumcard" }, summary, startBtn),
       h("p", { class: "muted", style: "margin-top:14px" },
         "Tipp: Mit „Container vor Backup stoppen“ (Einstellungen) werden Container konsistent gesichert und danach wieder gestartet."));
@@ -566,13 +619,14 @@ const PAGES = {
     drawDest();
     const NFIELDS = {
       ntfy: [["url", "Server (leer = ntfy.sh)"], ["topic", "Topic"], ["token", "Zugriffstoken (optional)", "password"]],
+      gotify: [["url", "Server-URL (z. B. http://192.168.1.5:8070)"], ["token", "App-Token", "password"]],
       telegram: [["token", "Bot-Token", "password"], ["chat_id", "Chat-ID"]],
       discord: [["url", "Webhook-URL"]],
       webhook: [["url", "URL (erhält JSON POST)"]],
       smtp: [["host", "Server"], ["port", "Port"], ["security", "Verschlüsselung", "security"], ["user", "Benutzer"],
         ["password", "Passwort", "password"], ["sender", "Absender"], ["to", "Empfänger"]],
     };
-    const NTYPES = { ntfy: "ntfy", telegram: "Telegram", discord: "Discord", webhook: "Webhook (JSON)", smtp: "E-Mail (SMTP)" };
+    const NTYPES = { ntfy: "ntfy", gotify: "Gotify", telegram: "Telegram", discord: "Discord", webhook: "Webhook (JSON)", smtp: "E-Mail (SMTP)" };
     const nBox = h("div", {});
     const drawNotify = () => {
       const n = c.notify;
@@ -884,7 +938,7 @@ const PAGES = {
         h("button", { class: "btn", onclick: guard(printEmergencySheet) }, "Notfallblatt drucken")),
       h("div", { class: "card" }, h("ol", { class: "steps" },
         h("li", {}, h("b", {}, "Backup-Ziel und Schlüssel bereithalten"), "Wo liegen die Backups (NAS-Freigabe, SFTP/S3-Zugangsdaten, USB-Platte)? Dazu das ", h("b", {}, "Backup-Passwort"), " oder den ausgedruckten ", h("b", {}, "Notfallschlüssel"), " – ohne beides sind die Backups nicht lesbar."),
-        h("li", {}, h("b", {}, "Neuen Unraid-Stick erstellen"), "Mit dem offiziellen USB Creator von Unraid einen frischen Stick erzeugen (Lizenz-Hinweis unten)."),
+        h("li", {}, h("b", {}, "Neuen Unraid-Stick erstellen"), "Mit dem offiziellen USB Creator von Unraid einen frischen Stick erzeugen (Lizenz-Hinweis unten). Lief dein Server mit interner Boot-Platte, ist das ein temporärer Stick (siehe Kasten unten)."),
         h("li", {}, h("b", {}, "Rescue-System starten"), "Vom Ventoy-Stick mit dieser ISO booten, im Browser ", code("http://<IP>:8787"), " öffnen (IP steht auf dem Bildschirm)."),
         h("li", {}, h("b", {}, "Backup-Ziel anlegen"), "Unter „Einstellungen“ → Backup-Ziele → „Ziel hinzufügen“ (Freigabe, SFTP, S3 oder eingebundene Platte), „Verbindung testen“. Liegt dort ein Repository mit anderem Passwort, trägst du Backup-Passwort oder Notfallschlüssel ein. Danach erscheinen alle Backups unter „Wiederherstellen“."),
         h("li", {}, h("b", {}, "Stick-Konfiguration zurückspielen"), "„Wiederherstellen“ → Backup wählen → nur „Unraid-Stick“ → Ziel auf den eingebundenen neuen Stick setzen (z. B. ", code("/mnt/ub/UNRAID"), ")."),
@@ -892,7 +946,10 @@ const PAGES = {
         h("li", {}, h("b", {}, "Appdata & VMs zurückholen"), "Dieses Programm als Docker-Container wieder starten (Template ist im Stick-Backup) und Appdata, VM-Definitionen und ggf. VM-Disks wiederherstellen – oder bereits im Rescue-System auf einen Cache-Pool."),
         h("li", {}, h("b", {}, "Container neu erstellen"), "Docker aktivieren → Apps → „Previous Apps“ → alle Container auswählen und installieren. Sie nutzen die wiederhergestellten Templates und Appdata."),
         h("li", {}, h("b", {}, "VM-Dienst aktivieren"), "Falls libvirt.img zurückgespielt wurde, sind alle VMs sofort wieder da."))),
-      h("div", { class: "notice warn", style: "margin-top:16px" }, h("b", {}, "Lizenz: "), "Die Unraid-Lizenz ist an die GUID des Sticks gebunden. Ein neuer Stick braucht eine Lizenzübertragung (einmal pro Jahr kostenlos über das Unraid-Konto). Wird der alte Stick repariert/geklont, bleibt die ", code("Pro.key"), " aus dem Backup gültig."),
+      h("div", { class: "notice info", style: "margin-top:16px" }, h("b", {}, "Unraid auf interner Boot-Platte (NVMe/SSD, ab Unraid 7.3): "),
+        "Gesichert wird genauso (Quelle „Unraid-Boot“). Zurückgespielt wird die Konfiguration aber auf einen ", h("b", {}, "temporären USB-Stick"), ", der mit dem Unraid USB Creator erstellt wurde: Stick-Konfiguration wiederherstellen → vom Stick booten → in Unraid unter ",
+        h("i", {}, "Einstellungen → Onboarding-Assistent"), " wieder auf interne Boot-Platte umstellen. Die Lizenz bleibt dabei erhalten (Schlüssel liegt im Backup). Eine interne Boot-Platte lässt sich aus dem Rescue-System nicht direkt beschreiben."),
+      h("div", { class: "notice warn" }, h("b", {}, "Lizenz: "), "Die Unraid-Lizenz ist an die GUID des Sticks gebunden. Ein neuer Stick braucht eine Lizenzübertragung (einmal pro Jahr kostenlos über das Unraid-Konto). Wird der alte Stick repariert/geklont, bleibt die ", code("Pro.key"), " aus dem Backup gültig."),
       h("div", { class: "notice warn" }, h("b", {}, "Parity: "), "Schreibe nie direkt auf Array-Disks (/dev/sdX) aus dem Rescue-System. Nur Stick, Cache-Pools und Backup-Laufwerke. Daten auf Array-Disks erst nach dem Array-Start aus Unraid heraus zurückspielen."));
   },
 };
@@ -947,8 +1004,8 @@ async function printEmergencySheet() {
     h("h3", { style: "margin-top:20px" }, "Backup-Ziele"),
     r.targets.length ? h("ul", {}, r.targets.map((t) => h("li", {}, h("b", {}, t.name), " – ", t.where))) : h("p", {}, "Noch kein Ziel eingerichtet."),
     h("h3", { style: "margin-top:20px" }, "Wiederherstellung in vier Schritten"),
-    h("ol", {}, h("li", {}, "Neuen Unraid-Stick erstellen, Lizenz im Unraid-Konto übertragen."), h("li", {}, "Vom Rescue-Stick booten (oder Docker-Container neu starten) und das Ziel unter „Einstellungen → Backup-Ziele“ eintragen."),
-      h("li", {}, "Bei „anderes Passwort“ den ", h("b", {}, "Notfallschlüssel"), " als Passwort eingeben."), h("li", {}, "Stick-Konfiguration, danach Appdata und VMs wiederherstellen.")),
+    h("ol", {}, h("li", {}, "Neuen Unraid-Stick erstellen (bei interner Boot-Platte: einen temporären Stick), Lizenz im Unraid-Konto übertragen."), h("li", {}, "Vom Rescue-Stick booten (oder Docker-Container neu starten) und das Ziel unter „Einstellungen → Backup-Ziele“ eintragen."),
+      h("li", {}, "Bei „anderes Passwort“ den ", h("b", {}, "Notfallschlüssel"), " als Passwort eingeben."), h("li", {}, "Stick-Konfiguration, danach Appdata und VMs wiederherstellen. Bei interner Boot-Platte: in Unraid Einstellungen → Onboarding-Assistent → auf interne Boot-Platte umstellen.")),
     h("p", { class: "muted", style: "margin-top:16px" }, "Ohne dieses Programm: restic (restic.net) auf einem beliebigen Rechner – restic -r <Ziel>/unraid-backup-restic snapshots; Passwort = Notfallschlüssel."),
     h("div", { class: "row noprint", style: "margin-top:18px" }, h("button", { class: "btn primary", onclick: () => { document.body.classList.add("printing"); window.print(); } }, "Drucken"),
       h("button", { class: "btn", onclick: close }, "Schließen")))));
