@@ -24,6 +24,7 @@ cfg = engine.default_config()
 cfg["compression"] = "gzip"
 cfg["stop_containers"] = False      # Tests dürfen niemals echte Container anhalten
 cfg["stop_vms"] = False
+cfg["db_dumps"] = {"enabled": False, "sqlite": False, "skip": []}   # Tests dürfen keine echten Container ansprechen
 mgr = engine.JobManager()
 ids = ["flash", "appdata", "libvirt"]
 job = mgr.start("backup", "t", lambda j: engine.run_backup(j, cfg, ids))
@@ -209,6 +210,103 @@ if shutil.which("age") and shutil.which("age-keygen"):
     print("Verschlüsselung OK")
 else:
     print("(age nicht installiert – Verschlüsselungstests übersprungen)")
+
+# ---- Datenbank-Dumps (gefälschtes docker im PATH) ----
+fake = os.path.join(root, "fakebin"); os.makedirs(fake)
+state = os.path.join(root, "dbstate"); os.makedirs(state)
+open(os.path.join(fake, "docker"), "w").write("""#!/bin/sh
+# ps -> zwei DB-Container + ein anderer
+if [ "$1" = "ps" ]; then
+  printf 'pg1\\tpostgres:16\\nmaria\\tlinuxserver/mariadb:latest\\nweb\\tnginx:latest\\nbroken\\tpostgres:15\\n'; exit 0; fi
+if [ "$1" = "exec" ]; then
+  shift; [ "$1" = "-i" ] && { shift; cat > "%(state)s/restored-$1"; exit 0; }
+  c="$1"
+  case "$c" in
+    pg1) echo "-- PostgreSQL dump"; echo "CREATE TABLE t (id int); -- pg1 daten";;
+    maria) echo "-- MariaDB dump"; echo "CREATE TABLE t (id int); -- maria daten";;
+    broken) echo "pg_dumpall: Verbindung abgelehnt" >&2; exit 1;;
+  esac; exit 0; fi
+exit 0
+""" % {"state": state})
+os.chmod(os.path.join(fake, "docker"), 0o755)
+oldpath = os.environ["PATH"]; os.environ["PATH"] = fake + ":" + oldpath
+import dbdump
+assert [c["name"] for c in dbdump.find_containers()] == ["pg1", "maria", "broken"]
+assert dbdump.kind_of("tensorchord/pgvecto-rs:pg16") == "postgres" and dbdump.kind_of("lscr.io/linuxserver/mariadb") == "mysql"
+assert dbdump.kind_of("nginx") is None and dbdump.kind_of("redis:7") is None
+
+cfg6 = engine.default_config(); cfg6["compression"] = "gzip"; cfg6["stop_containers"] = False
+cfg6["destination"] = os.path.join(root, "dest6"); cfg6["db_dumps"] = {"enabled": True, "sqlite": engine.which("sqlite3") is not None, "skip": []}
+if engine.which("sqlite3"):
+    subprocess.run(["sqlite3", appdata + "/plex/app.db", "CREATE TABLE x(v text); INSERT INTO x VALUES ('hallo');"], check=True)
+job = mgr.start("backup", "t", lambda j: engine.run_backup(j, cfg6, ["appdata"]))
+while job.state == "running": time.sleep(0.1)
+assert job.state == "done", job.error       # ein fehlgeschlagener Dump bricht das Backup nicht ab
+b6 = engine.list_backups(cfg6)[0]
+m6 = engine.load_manifest(cfg6, b6["name"])
+dbs = {d.get("container") or os.path.basename(d.get("source", "")): d for d in m6["databases"]}
+assert dbs["pg1"]["ok"] and dbs["maria"]["ok"] and not dbs["broken"]["ok"] and "abgelehnt" in dbs["broken"]["error"], dbs
+assert "web" not in dbs
+assert not os.path.exists(os.path.join(engine.resolve_backup(cfg6, b6["name"]), "db", "broken.postgres.sql.gz"))
+if engine.which("sqlite3"):
+    assert dbs["app.db"]["ok"] and dbs["app.db"]["kind"] == "sqlite", dbs
+assert len(b6["databases"]) == len(dbs)
+# Verify prüft auch die Dumps
+job = mgr.start("verify", "v", lambda j: engine.run_verify(j, cfg6, b6["name"]))
+while job.state == "running": time.sleep(0.1)
+assert job.state == "done", job.error
+# Restore: SQL landet im Container
+job = mgr.start("restore", "r", lambda j: engine.run_restore_db(j, cfg6, b6["name"], dbs["pg1"]["file"]))
+while job.state == "running": time.sleep(0.1)
+assert job.state == "done", job.error
+assert "pg1 daten" in open(state + "/restored-pg1").read()
+# nicht vorhandene/kaputte Dumps werden abgelehnt
+job = mgr.start("restore", "r", lambda j: engine.run_restore_db(j, cfg6, b6["name"], dbs["broken"]["file"]))
+while job.state == "running": time.sleep(0.1)
+assert job.state == "error"
+# Manipulierter Dump wird erkannt
+dp = os.path.join(engine.resolve_backup(cfg6, b6["name"]), dbs["maria"]["file"])
+d = bytearray(open(dp, "rb").read()); d[-3] ^= 0xFF; open(dp, "wb").write(d)
+job = mgr.start("restore", "r", lambda j: engine.run_restore_db(j, cfg6, b6["name"], dbs["maria"]["file"]))
+while job.state == "running": time.sleep(0.1)
+assert job.state == "error" and "Prüfsumme" in job.error, job.error
+# SQLite zurückspielen (Original wird als .pre-restore behalten)
+if engine.which("sqlite3"):
+    os.unlink(appdata + "/plex/app.db")
+    job = mgr.start("restore", "r", lambda j: engine.run_restore_db(j, cfg6, b6["name"], dbs["app.db"]["file"]))
+    while job.state == "running": time.sleep(0.1)
+    assert job.state == "done", job.error
+    out = subprocess.run(["sqlite3", appdata + "/plex/app.db", "SELECT v FROM x"], capture_output=True, text=True).stdout.strip()
+    assert out == "hallo", out
+# Deaktiviert / übersprungen
+cfg6["db_dumps"] = {"enabled": True, "sqlite": False, "skip": ["pg1", "maria", "broken"]}
+job = mgr.start("backup", "t", lambda j: engine.run_backup(j, cfg6, ["appdata"]))
+while job.state == "running": time.sleep(0.1)
+assert job.state == "done" and "databases" not in engine.load_manifest(cfg6, engine.list_backups(cfg6)[0]["name"])
+# Mit Verschlüsselung
+if engine.which("age"):
+    kp = subprocess.run(["age-keygen"], capture_output=True, text=True)
+    pub6 = [l for l in (kp.stdout + kp.stderr).splitlines() if "age1" in l and "AGE-SECRET" not in l][0].split()[-1]
+    priv6 = [l for l in kp.stdout.splitlines() if l.startswith("AGE-SECRET-KEY-")][0]
+    cfg6["db_dumps"] = {"enabled": True, "sqlite": False, "skip": ["broken"]}
+    cfg6["encryption"] = {"enabled": True, "recipient": pub6}
+    job = mgr.start("backup", "t", lambda j: engine.run_backup(j, cfg6, ["appdata"]))
+    while job.state == "running": time.sleep(0.1)
+    assert job.state == "done", job.error
+    b7 = engine.list_backups(cfg6)[0]; m7 = engine.load_manifest(cfg6, b7["name"])
+    pg = [d for d in m7["databases"] if d["container"] == "pg1"][0]
+    assert pg["encrypted"] and pg["file"].endswith(".age")
+    assert b"pg1 daten" not in open(os.path.join(engine.resolve_backup(cfg6, b7["name"]), pg["file"]), "rb").read()
+    job = mgr.start("restore", "r", lambda j: engine.run_restore_db(j, cfg6, b7["name"], pg["file"]))
+    while job.state == "running": time.sleep(0.1)
+    assert job.state == "error"          # ohne Schlüssel
+    os.unlink(state + "/restored-pg1")
+    job = mgr.start("restore", "r", lambda j: engine.run_restore_db(j, cfg6, b7["name"], pg["file"], priv6))
+    while job.state == "running": time.sleep(0.1)
+    assert job.state == "done", job.error
+    assert "pg1 daten" in open(state + "/restored-pg1").read()
+os.environ["PATH"] = oldpath
+print("Datenbank-Dumps OK")
 
 shutil.rmtree(root)
 print("ALLE TESTS OK")

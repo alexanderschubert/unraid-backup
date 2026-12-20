@@ -38,6 +38,21 @@ Rescue-Modus. Alle Backups der Freigabe erscheinen unter *Wiederherstellen*.
   Ports/Pfaden, VMs, Plugins, Lizenzdatei und – wenn `/var/local/emhttp` eingebunden ist – die Platten-Zuordnung
   mit Seriennummern. Aufrufbar über den Knopf *Steckbrief* beim Backup.
 
+## Datenbank-Dumps
+
+Eine Dateikopie einer laufenden Datenbank ist oft unbrauchbar. Deshalb werden **PostgreSQL-** und **MariaDB/MySQL-Container**
+(erkannt am Image-Namen, auch `linuxserver/mariadb`, `postgis`, `pgvecto-rs` …) vor dem Backup per Dump gesichert
+(`pg_dumpall` bzw. `mariadb-dump --single-transaction`, im Container ausgeführt; Zugangsdaten aus dessen Umgebungsvariablen
+`POSTGRES_USER`, `MARIADB_ROOT_PASSWORD`/`MYSQL_ROOT_PASSWORD`). Die Dumps liegen im Backup unter `db/`, werden wie die Archive
+komprimiert, bei aktiver Verschlüsselung mit age verschlüsselt, per SHA-256 geprüft und im Manifest aufgeführt.
+
+- Ein fehlgeschlagener Dump bricht das Backup nicht ab, wird aber als Warnung protokolliert und im Manifest vermerkt.
+- Optional (Einstellungen): **SQLite-Dateien** in Appdata (`.db`/`.sqlite`) werden per `sqlite3 .backup` gesichert.
+- Wiederherstellen → Backup wählen → *Datenbank-Dumps* → *Einspielen*. SQL-Dumps gehen in den laufenden Container
+  (am besten eine frische, leere Datenbank), SQLite-Dateien ersetzen das Original (das als `.pre-restore-…` bleibt).
+- Ohne dieses Programm: `zstd -dc x.postgres.sql.zst | docker exec -i <container> psql -U postgres` (bei `.age` zuerst `age -d -i schluessel.txt`).
+- Nicht abgedeckt: MongoDB, Redis (Container ggf. stoppen lassen).
+
 ## Verschlüsselung
 
 Optional werden alle Archive mit [age](https://age-encryption.org) verschlüsselt (X25519 + ChaCha20-Poly1305,
