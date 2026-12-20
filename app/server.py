@@ -47,7 +47,7 @@ def load_config():
     try:
         with open(CONFIG_FILE) as f:
             saved = json.load(f)
-        for k in ("destination", "compression", "retention", "stop_containers", "stop_vms", "schedule", "notify", "encryption", "db_dumps", "monitor", "restore_test"):
+        for k in ("destination", "compression", "retention", "stop_containers", "stop_vms", "schedule", "notify", "encryption", "db_dumps", "monitor", "restore_test", "exclude_dirs"):
             if k in saved:
                 cfg[k] = saved[k]
         if isinstance(saved.get("share"), dict):
@@ -121,6 +121,10 @@ def sanitize_config(c):
         if on and not rec:
             raise ValueError("Zum Aktivieren der Verschlüsselung fehlt der öffentliche Schlüssel")
         cfg["encryption"] = {"enabled": on, "recipient": rec}
+    ex = c.get("exclude_dirs")
+    if isinstance(ex, dict):
+        cfg["exclude_dirs"] = {k: sorted({d for d in v if isinstance(d, str) and d and "/" not in d and d not in (".", "..")})[:2000]
+                               for k, v in ex.items() if re.match(r"^[a-z0-9_-]{1,32}$", str(k)) and isinstance(v, list) and v}
     tg = c.get("targets")
     if isinstance(tg, list):
         old = {t["id"]: t for t in cfg.get("targets", [])}
@@ -258,6 +262,19 @@ def record_history(job):
         save_json(HISTORY_FILE, h[:HISTORY_MAX])
 
 
+def default_selection(cfg, ids):
+    """Gespeicherte Abwahl (Container/VMs/Ordner) -> Auswahl der Unterordner je Quelle. Neue Ordner sind automatisch dabei."""
+    sel = {}
+    for it in cfg["items"]:
+        ex = (cfg.get("exclude_dirs") or {}).get(it["id"])
+        if it["id"] in ids and ex and os.path.isdir(it["path"]):
+            kids = engine.list_children(it["path"])
+            keep = [k for k in kids if k not in ex]
+            if len(keep) != len(kids):
+                sel[it["id"]] = keep
+    return sel
+
+
 def emergency_sheet(cfg):
     """Daten für das druckbare Notfallblatt (Schlüssel, Ziele – ohne Zugangsdaten)."""
     return {"key": runs.read_emergency(), "host": engine.hostname(), "date": datetime.date.today().isoformat(),
@@ -375,7 +392,7 @@ def scheduler_loop():
 
             def scheduled(job, cfg=cfg, ids=ids):
                 job.say("Geplanter Lauf")
-                runs.run_backup(job, cfg, ids)
+                runs.run_backup(job, cfg, ids, default_selection(cfg, ids))
             JOBS.start("backup", "Geplantes Backup", scheduled)
         except engine.Busy:
             pass
@@ -710,6 +727,8 @@ class Handler(BaseHTTPRequestHandler):
             pw = body.get("password") or raw["share"].get("password", "")
             return self._send(200, {"shares": list_smb_shares(str(body.get("host", "")).strip(), str(body.get("user", "")), pw)})
         cfg = effective(raw, strict=False)
+        if path == "sources" and method == "GET":
+            return self._send(200, {"containers": engine.containers_catalog(), "vms": engine.vms_catalog()})
         if path == "items" and method == "GET":
             want_children = q.get("children", ["0"])[0] == "1"
             out = []
@@ -744,8 +763,22 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, engine.inventory())
         if path == "backup/start" and method == "POST":
             ids = body.get("items") or [i["id"] for i in cfg["items"] if i.get("enabled")]
-            sel = body.get("selection") if isinstance(body.get("selection"), dict) else {}
-            sel = {k: [str(x) for x in v] for k, v in sel.items() if isinstance(v, list)}
+            if isinstance(body.get("selection"), dict):
+                sel = {k: [str(x) for x in v] for k, v in body["selection"].items() if isinstance(v, list)}
+                if body.get("remember"):
+                    with _cfg_lock:
+                        stored = load_config()
+                        ex = dict(stored.get("exclude_dirs") or {})
+                        for it in stored["items"]:
+                            if it["id"] in ids and os.path.isdir(it["path"]):
+                                kids = engine.list_children(it["path"])
+                                chosen = set(sel.get(it["id"], kids))
+                                ex[it["id"]] = [k for k in kids if k not in chosen]
+                        stored["exclude_dirs"] = {k: v for k, v in ex.items() if v}
+                        save_json(CONFIG_FILE, stored)
+                    cfg = dict(cfg, exclude_dirs=stored["exclude_dirs"])
+            else:
+                sel = default_selection(cfg, ids)
 
             tids = [x for x in body.get("targets", []) if isinstance(x, str)] or None
 
@@ -868,7 +901,7 @@ class Handler(BaseHTTPRequestHandler):
         return {
             "mode": MODE, "hostname": engine.hostname(), "unraid_version": engine.unraid_version(),
             "destination": {k: first.get(k) for k in ("path", "exists", "writable", "share", "error", "free", "total", "used")},
-            "targets": tstat,
+            "targets": tstat, "boot": engine.boot_info(),
             "backups": len(last), "last_backup": last[0] if last else None,
             "next_run": nr.isoformat() if nr else None,
             "schedule_enabled": cfg["schedule"].get("enabled", False),
