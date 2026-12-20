@@ -140,7 +140,11 @@ GUI: `http://<unraid-ip>:8787`. Beim ersten Start führt ein Assistent durch Not
 
 Alternativ: `docker compose -f docker/docker-compose.yml up -d --build`.
 
-Sicherheit: Mit `UB_PASSWORD` lässt sich ein Passwort setzen. Der Container hat Root-Zugriff auf
+Anmeldung: Mit der Container-Variable `UB_PASSWORD` – oder in der Oberfläche unter *Einstellungen → Zugang zur Oberfläche* –
+lässt sich ein Passwort setzen; dann erscheint eine **Anmeldeseite** (Sitzung 12 Stunden, „Angemeldet bleiben“ 30 Tage, Bremse nach
+5 Fehlversuchen; das in der Oberfläche gesetzte Passwort liegt nur als scrypt-Hash in `/config/auth.json`). Skripte können weiter
+`Authorization: Basic` verwenden. Passwort vergessen: `/config/auth.json` löschen oder `UB_PASSWORD` setzen.
+Ohne HTTPS nicht ins Internet stellen (Reverse-Proxy mit `X-Forwarded-Proto: https` setzt das Cookie als „Secure“). Der Container hat Root-Zugriff auf
 Stick und Shares – nicht ins Internet stellen.
 
 ### 2. Rescue-System (Neuinstallation, bootbar über Ventoy/USB)

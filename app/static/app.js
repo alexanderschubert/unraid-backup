@@ -24,6 +24,7 @@ async function api(method, path, body) {
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await r.json().catch(() => ({}));
+  if (r.status === 401 && data.login) { location.reload(); throw new Error("Sitzung abgelaufen – bitte neu anmelden."); }
   if (!r.ok) throw new Error(data.error || r.statusText);
   return data;
 }
@@ -84,6 +85,7 @@ function renderFoot() {
   if (!foot) return;
   foot.replaceChildren(
     h("div", { class: "mode" }, h("span", { class: "dot" }), S.status?.mode === "rescue" ? "Rescue-System (USB-Boot)" : "Docker-Modus"),
+    S.status?.auth ? h("button", { class: "btn sm", style: "width:100%;justify-content:center;margin-bottom:10px", onclick: async () => { await api("POST", "logout"); location.reload(); } }, "Abmelden") : null,
     h("div", { class: "theme", role: "group", "aria-label": "Erscheinungsbild" },
       [["auto", "auto", "Automatisch"], ["light", "sun", "Hell"], ["dark", "moon", "Dunkel"]].map(([v, ic, label]) =>
         h("button", { class: t === v ? "on" : "", title: label, "aria-label": label, onclick: () => setTheme(v) }, icon(ic)))));
@@ -758,6 +760,33 @@ const PAGES = {
               }) }, "Notfallschlüssel erzeugen")));
     };
     drawSec();
+    // ---- Zugang zur Oberfläche ----
+    const accBox = h("div", {});
+    const drawAcc = () => {
+      const src = S.status && S.status.auth_source, on = !!(S.status && S.status.auth);
+      if (src === "env") {
+        accBox.replaceChildren(h("div", { class: "notice info" }, "🔒 Die Anmeldung ist aktiv. Das Passwort kommt aus der Container-Variable ", h("code", {}, "UB_PASSWORD"),
+          " – ändere es dort (Unraid: Docker → Container bearbeiten)."));
+        return;
+      }
+      const cur = h("input", { type: "password", autocomplete: "current-password" }), nw = h("input", { type: "password", autocomplete: "new-password" }), nw2 = h("input", { type: "password", autocomplete: "new-password" });
+      const send = (newPw) => guard(async () => {
+        if (newPw && nw.value !== nw2.value) throw new Error("Die beiden neuen Passwörter sind nicht gleich.");
+        await api("POST", "auth/password", { current: cur.value, new: newPw ? nw.value : "" });
+        toast(newPw ? "Passwort gespeichert" : "Passwort entfernt");
+        S.status = await get("status"); renderNav(); drawAcc();
+      });
+      accBox.replaceChildren(
+        on ? h("div", { class: "notice info" }, "🔒 Die Oberfläche verlangt eine Anmeldung.") : h("div", { class: "notice warn" }, "Kein Passwort: Jeder im Netzwerk kann diese Oberfläche öffnen und damit deinen Server steuern. Setze ein Passwort – und stelle sie nicht ohne HTTPS ins Internet."),
+        on ? h("div", { class: "field" }, h("label", { class: "f" }, "Aktuelles Passwort"), cur) : null,
+        h("div", { class: "grid", style: "grid-template-columns:1fr 1fr;gap:14px" },
+          h("div", { class: "field" }, h("label", { class: "f" }, on ? "Neues Passwort (mind. 8 Zeichen)" : "Passwort (mind. 8 Zeichen)"), nw),
+          h("div", { class: "field" }, h("label", { class: "f" }, "Wiederholen"), nw2)),
+        h("div", { class: "row" }, h("button", { class: "btn primary", onclick: send(true) }, on ? "Passwort ändern" : "Passwort festlegen"),
+          on ? h("button", { class: "btn danger", onclick: send(false) }, "Passwort entfernen") : null),
+        on ? h("p", { class: "muted", style: "font-size:12.5px;margin-top:10px" }, "Andere angemeldete Geräte müssen sich nach einer Änderung neu anmelden. Vergessen? Lösche /config/auth.json oder setze UB_PASSWORD.") : null);
+    };
+    drawAcc();
     const rtBox = h("div", {});
     const drawRt = () => {
       const r = c.restore_test, last = S.status && S.status.restore_test;
@@ -884,6 +913,7 @@ const PAGES = {
             h("div", { class: "days" }, dayNames.map((n, d) => h("label", {}, h("input", { type: "checkbox", checked: c.schedule.days.includes(d),
               onchange: (e) => { const s = new Set(c.schedule.days); e.target.checked ? s.add(d) : s.delete(d); c.schedule.days = [...s].sort(); } }), h("span", {}, n))))))),
       h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Verschlüsselung & Notfallschlüssel"), secBox),
+      h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Zugang zur Oberfläche"), accBox),
       h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Benachrichtigungen"), nBox),
       h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Restore-Test"), rtBox),
       h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Ping-Überwachung"), mBox),
@@ -1026,7 +1056,9 @@ PAGES.setup = async () => {
   if (WIZ.step === 0) {
     body.append(h("h1", {}, "Willkommen bei Unraid Backup"),
       h("p", { class: "muted" }, "In wenigen Minuten ist dein Server geschützt – verschlüsselt, mit Versionen, auf ein oder mehrere Ziele. Dazu brauchst du: einen Ort für die Backups (NAS, Platte, SFTP, S3) und fünf Minuten."),
-      h("div", { class: "notice info" }, "Die Oberfläche ist standardmäßig ohne Anmeldung erreichbar. Mit der Container-Variable ", h("code", {}, "UB_PASSWORD"), " kannst du ein Passwort verlangen; nicht ohne HTTPS ins Internet stellen."),
+      S.status && S.status.auth
+        ? h("div", { class: "notice info" }, "🔒 Die Oberfläche ist durch ein Passwort geschützt.")
+        : h("div", { class: "notice warn" }, "Die Oberfläche ist ohne Anmeldung erreichbar. Ein Passwort setzt du später unter Einstellungen → „Zugang zur Oberfläche“ (oder mit der Container-Variable ", h("code", {}, "UB_PASSWORD"), "). Nicht ohne HTTPS ins Internet stellen."),
       h("ol", { class: "steps" }, h("li", {}, h("b", {}, "Notfallschlüssel"), "Damit kommst du auch nach einem Totalausfall an deine Backups."),
         h("li", {}, h("b", {}, "Backup-Ziel"), "Wohin gesichert wird."), h("li", {}, h("b", {}, "Auswahl & Zeitplan"), "Was und wann.")));
     foot.append(h("a", { class: "muted", href: "#", onclick: (e) => { e.preventDefault(); skip(); } }, "Überspringen"), h("span", { class: "spacer" }), nextBtn("Los geht’s", async () => next(1)));

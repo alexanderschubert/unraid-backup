@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 """Unraid Backup – Webserver (nur Standardbibliothek)."""
-import base64
-import hmac
 import json
 import mimetypes
 import os
@@ -17,6 +15,7 @@ from urllib.parse import urlparse, parse_qs
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import engine  # noqa: E402
+import auth  # noqa: E402
 import notify  # noqa: E402
 import runs  # noqa: E402
 import targets as T  # noqa: E402
@@ -34,6 +33,8 @@ CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 STATE_FILE = os.path.join(CONFIG_DIR, "state.json")
 HISTORY_FILE = os.path.join(CONFIG_DIR, "history.json")
 runs.configure(CONFIG_DIR)
+AUTH = auth.Auth(CONFIG_DIR, PASSWORD)
+PUBLIC_STATIC = {"/login.js", "/app.css", "/logo.svg", "/favicon.svg", "/favicon.ico", "/apple-touch-icon.png"}
 
 JOBS = engine.JobManager()
 _cfg_lock = threading.Lock()
@@ -524,17 +525,43 @@ class Handler(BaseHTTPRequestHandler):
     def _err(self, code, msg):
         self._send(code, {"error": msg})
 
+    def _cookie(self, name):
+        for part in self.headers.get("Cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == name:
+                return v
+        return ""
+
     def _authed(self):
-        if not PASSWORD:
+        if not AUTH.enabled:
             return True
-        h = self.headers.get("Authorization", "")
-        if h.startswith("Basic "):
-            try:
-                _, _, pw = base64.b64decode(h[6:]).decode().partition(":")
-                return hmac.compare_digest(pw, PASSWORD)
-            except Exception:  # noqa
-                return False
-        return False
+        return AUTH.check_token(self._cookie("ub_session")) or AUTH.check_basic(self.headers.get("Authorization", ""))
+
+    def _session_header(self, token, life):
+        secure = "; Secure" if self.headers.get("X-Forwarded-Proto", "") == "https" else ""
+        return {"Set-Cookie": "ub_session=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d%s" % (token, life, secure)}
+
+    def _login(self):
+        ip = self.client_address[0]
+        wait = AUTH.wait_time(ip)
+        if wait:
+            return self._send(429, {"error": "Zu viele Versuche. Bitte in %d Sekunden erneut versuchen." % wait, "retry": wait})
+        try:
+            body = self._body()
+        except ValueError:
+            return self._err(400, "Ungültige Anfrage")
+        if not AUTH.enabled:
+            return self._send(200, {"ok": True})
+        if AUTH.verify(str(body.get("password", ""))):
+            AUTH.succeeded(ip)
+            token, life = AUTH.make_token(bool(body.get("remember")))
+            return self._send(200, {"ok": True}, extra=self._session_header(token, life))
+        AUTH.failed(ip)
+        time.sleep(0.6)
+        return self._send(401, {"error": "Falsches Passwort."})
+
+    def _logout(self):
+        return self._send(200, {"ok": True}, extra=self._session_header("", 0))
 
     def _body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -556,10 +583,20 @@ class Handler(BaseHTTPRequestHandler):
         self._dispatch("DELETE")
 
     def _dispatch(self, method):
-        if not self._authed():
-            return self._send(401, {"error": "Anmeldung erforderlich"},
-                              extra={"WWW-Authenticate": 'Basic realm="Unraid Backup"'})
         u = urlparse(self.path)
+        # ohne Anmeldung erreichbar: Sitzungsstatus, Anmelden, Abmelden, Dateien der Anmeldeseite
+        if u.path == "/api/session" and method == "GET":
+            return self._send(200, {"auth": AUTH.enabled, "authed": self._authed(), "source": AUTH.source})
+        if u.path in ("/api/login", "/api/logout") and method == "POST":
+            if self.headers.get("X-Requested-With") != "ub":
+                return self._err(403, "CSRF-Schutz")
+            return self._login() if u.path == "/api/login" else self._logout()
+        if not self._authed():
+            if method == "GET" and u.path in PUBLIC_STATIC:
+                return self._static(u.path)
+            if u.path.startswith("/api/") or method != "GET":
+                return self._send(401, {"error": "Anmeldung erforderlich", "login": True})
+            return self._static("/login.html")           # jede Seite zeigt ohne Anmeldung die Anmeldeseite
         if not u.path.startswith("/api/"):
             return self._static(u.path)
         # CSRF-Schutz: Schreibende Aufrufe brauchen einen Custom-Header
@@ -686,6 +723,15 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     raise ValueError("Verbindung fehlgeschlagen: %s" % e)
             return self._send(200, info)
+        if path == "auth/password" and method == "POST":
+            if JOBS.busy():
+                raise engine.Busy()
+            AUTH.set_password(str(body.get("new", "")), str(body.get("current", "")))
+            extra = {}
+            if AUTH.enabled:                       # neue Sitzung für dieses Gerät, alle anderen werden ungültig
+                tok, life = AUTH.make_token(False)
+                extra = self._session_header(tok, life)
+            return self._send(200, {"ok": True, "auth": AUTH.enabled}, extra=extra)
         if path == "history" and method == "GET":
             h = load_history()
             if q.get("id"):
@@ -907,7 +953,7 @@ class Handler(BaseHTTPRequestHandler):
             "schedule_enabled": cfg["schedule"].get("enabled", False),
             "tools": {n: bool(engine.which(n)) for n in ("zstd", "docker", "virsh", "pigz", "age", "restic")},
             "encryption": True, "emergency_key": runs.emergency_exists(),
-            "gnu_tar": engine.TAR_GNU, "auth": bool(PASSWORD),
+            "gnu_tar": engine.TAR_GNU, "auth": AUTH.enabled, "auth_source": AUTH.source,
             "last_speed": load_state().get("last_speed"),
             "restore_test": load_state().get("restore_test"),
         }

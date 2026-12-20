@@ -30,3 +30,6 @@ jobs:
 
       - name: Quellen-Einstellungen
         run: python3 tests/test_items.py
+
+      - name: Anmeldung
+        run: python3 tests/test_auth.py
