@@ -23,7 +23,11 @@ nach dem ersten Vollbackup werden nur noch Änderungen übertragen. Unter *Einst
 mehrere Ziele an:
 
 - **Ordner / Laufwerk** (z. B. ein per Unassigned Devices eingebundenes USB-Laufwerk),
-- **Netzwerk-Freigabe** per SMB oder NFS (Server, Freigabe, Unterordner, Zugangsdaten; „Verbindung testen“).
+- **Netzwerk-Freigabe** per SMB oder NFS (Server, Freigabe, Unterordner, Zugangsdaten; „Verbindung testen“),
+- **SFTP-Server** (z. B. Hetzner Storage Box) mit Passwort oder SSH-Schlüssel (ohne Passphrase). Vor dem ersten Speichern wird die
+  **Server-Identität geprüft**: das Programm zeigt die Fingerabdrücke, du bestätigst sie, danach werden sie fest hinterlegt –
+  ein untergeschobener Server wird abgelehnt. Technisch läuft SFTP über rclone.
+- **S3-Speicher** (AWS, Wasabi, Backblaze B2, MinIO …): Server, Bucket, Ordner im Bucket, Zugriffs- und geheimer Schlüssel.
 
 Jedes Backup kann auf alle oder ausgewählte Ziele gehen. In jedem Ziel liegt ein Repository im Ordner `unraid-backup-restic`.
 Liegt dort schon eines (z. B. nach einer Neuinstallation), wird es weiterverwendet.
@@ -37,7 +41,7 @@ Liegt dort schon eines (z. B. nach einer Neuinstallation), wird es weiterverwend
 - Aufbewahrung: die letzten *N* Läufe je Ziel; ein Lauf wird immer als Ganzes entfernt.
 - Ohne dieses Programm: `restic -r <Ziel>/unraid-backup-restic snapshots` (Passwort oder Notfallschlüssel). Details in `RESTORE.txt` im Meta-Snapshot.
 
-Geplant: SFTP, S3, OneDrive, Google Drive (siehe `docs/RESTIC.md`).
+Geplant: OneDrive, Google Drive (siehe `docs/RESTIC.md`).
 
 ## Weitere Funktionen
 
@@ -50,6 +54,11 @@ Geplant: SFTP, S3, OneDrive, Google Drive (siehe `docs/RESTIC.md`).
   mit Seriennummern. Aufrufbar über den Knopf *Steckbrief* beim Backup.
 
 ## Restore-Test
+
+Bei **restic-Backups** prüft der Test: (1) die Repository-Struktur und einen einstellbaren Anteil (Standard 5 %) der gespeicherten
+Daten komplett (`restic check --read-data-subset`), (2) je Quelle zufällige Dateien, die in ein RAM-Verzeichnis zurückgeholt und
+auf Größe geprüft werden, (3) Datenbank-Dumps (lesbar, plausibel; SQLite mit `integrity_check`). Bei Cloud-Zielen verursacht
+der gelesene Anteil Datenverkehr – klein halten. Für **Altformat-Archive** gilt das Folgende.
 
 Eine Prüfsumme zeigt nur, dass eine Datei unverändert ist – nicht, dass sich das Backup wiederherstellen lässt. Der
 **Restore-Test** (Einstellungen → *Restore-Test*, per Zeitplan oder „Jetzt testen“) prüft das neueste (oder ein zufälliges)

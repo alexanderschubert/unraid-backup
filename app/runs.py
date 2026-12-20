@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -92,8 +93,8 @@ def create_emergency(cfg, rotate=False):
 # --------------------------------------------------------------------------
 def open_repo(t, create=True):
     """Bindet das Ziel ein und öffnet sein Repository (legt es bei Bedarf an)."""
-    url = T.repo_dir(t, create=create)
-    repo = R.Repo(url, passfile(), cache_dir=os.path.join(CONFIG_DIR, "cache", t["id"]))
+    url, env = T.repo_spec(t, CONFIG_DIR, create=create)
+    repo = R.Repo(url, passfile(), env=env, cache_dir=os.path.join(CONFIG_DIR, "cache", t["id"]))
     if create:
         fresh = repo.ensure()
         if fresh and emergency_exists():
@@ -255,8 +256,8 @@ def run_backup(job, cfg, item_ids, selection=None, target_ids=None):
             raise RuntimeError("Ziel „%s“ nicht verfügbar: %s" % (t["name"], e))
         repos.append((t, repo))
         # Das Repository darf nicht innerhalb einer Quelle liegen
-        real = os.path.realpath(repo.url)
-        for it in items:
+        real = os.path.realpath(repo.url) if t["kind"] in T.LOCAL else None
+        for it in items if real else []:
             src = os.path.realpath(it["path"])
             if real == src or real.startswith(src.rstrip("/") + "/"):
                 raise RuntimeError("Das Ziel „%s“ liegt innerhalb der Quelle „%s“ – das würde sich selbst sichern." % (t["name"], it["id"]))
@@ -476,3 +477,129 @@ def run_verify(job, cfg, name):
     job.say("Prüfe die Struktur und eine Stichprobe (10 %%) der gespeicherten Daten in %s …" % t["name"])
     repo.check(read_data_subset="10%")
     job.say("Repository ist in Ordnung.")
+
+
+def run_restore_test(job, cfg, name=None):
+    """Prüft ein restic-Backup wirklich: Repository-Struktur und Stichprobe der Daten (restic check), zufällige Dateien
+    je Quelle werden in ein RAM-Verzeichnis zurückgeholt und auf Größe geprüft, Datenbank-Dumps werden gelesen."""
+    import random
+    rt = cfg.get("restore_test") or {}
+    sample_n = max(1, min(100, int(rt.get("sample", 10) or 10)))
+    pct = max(0, min(100, int(rt.get("read_percent", 5) if rt.get("read_percent") is not None else 5)))
+    if not name:
+        lst = list_runs(cfg)
+        if not lst:
+            raise RuntimeError("Es gibt noch kein Backup zum Testen.")
+        name = (random.choice(lst) if rt.get("which") == "random" and len(lst) > 1 else lst[0])["name"]
+    t, repo, ts, snaps, meta = _run(cfg, name)
+    manifest = json.loads(repo.dump(meta["id"], META_DIR + "/manifest.json"))
+    items = [i for i in manifest["items"] if i.get("snapshot_id")]
+    dbs = [d for d in manifest.get("databases", []) if d.get("ok")]
+    job.say("Teste Backup %s auf %s (%d Quellen, %d Datenbank-Dumps)" % (name, t["name"], len(items), len(dbs)))
+    summary = {"backup": name, "archives": 0, "dumps": 0, "checksum_only": 0, "files_sampled": 0, "entries": 0, "problems": []}
+    problems = summary["problems"]
+    steps = 1 + len(items) + len(dbs)
+    done = 0
+
+    def tick():
+        nonlocal done
+        done += 1
+        job.report(done, steps)
+    job.report(0, steps)
+
+    job.step = "Prüfe Repository-Struktur und %d %% der Daten" % pct
+    try:
+        repo.check(read_data_subset=("%d%%" % pct) if pct else None)
+        job.say("Repository-Struktur und %s der gespeicherten Daten sind in Ordnung." % (("%d %%" % pct) if pct else "keine"))
+    except R.ResticError as e:
+        problems.append("Repository: %s" % e)
+        job.say("Repository: FEHLER – %s" % e, "error")
+    tick()
+
+    ram = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
+    for it in items:
+        job.check()
+        job.step = "Teste %s" % it["id"]
+        tmp = tempfile.mkdtemp(prefix="ubtest-", dir=ram)
+        try:
+            sample, entries = repo.sample_files(job, it["snapshot_id"], sample_n)
+            summary["entries"] += entries
+            if entries == 0:
+                raise RuntimeError("Snapshot ist leer")
+            if sample:
+                repo.restore(job, it["snapshot_id"], tmp, include=[p for p, _ in sample])
+                for path, size in sample:
+                    f = os.path.join(tmp, path.lstrip("/"))
+                    if not os.path.isfile(f):
+                        raise RuntimeError("Stichprobe fehlt nach dem Wiederherstellen: %s" % path)
+                    if os.path.getsize(f) != size:
+                        raise RuntimeError("Stichprobe hat falsche Größe (%d statt %d Bytes): %s" % (os.path.getsize(f), size, path))
+            summary["archives"] += 1
+            summary["files_sampled"] += len(sample)
+            job.say("%s: OK – %d Dateien im Snapshot, %d Stichproben zurückgeholt" % (it["id"], entries, len(sample)))
+        except engine.Cancelled:
+            raise
+        except Exception as ex:  # noqa
+            problems.append("%s: %s" % (it["id"], ex))
+            job.say("%s: FEHLER – %s" % (it["id"], ex), "error")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        tick()
+
+    for d in dbs:
+        job.check()
+        job.step = "Teste Dump %s" % (d.get("container") or os.path.basename(d.get("source", "")))
+        label = d.get("container") or os.path.basename(d.get("source", ""))
+        tmpf = None
+        try:
+            dump = repo.dump_stream(job, d["snapshot_id"], d["file"])
+            head, size = b"", 0
+            sink = None
+            if d.get("kind") == "sqlite":
+                fd, tmpf = tempfile.mkstemp(prefix="ubtest-", suffix=".db", dir=ram)
+                sink = os.fdopen(fd, "wb")
+            for chunk in iter(lambda: dump.stdout.read(1 << 20), b""):
+                job.check()
+                if len(head) < 4096:
+                    head += chunk[:4096 - len(head)]
+                size += len(chunk)
+                if sink:
+                    sink.write(chunk)
+            if sink:
+                sink.close()
+            dump.stdout.close()
+            dump.wait()
+            if dump.returncode != 0:
+                raise RuntimeError("restic dump endete mit Code %s" % dump.returncode)
+            if size == 0:
+                raise RuntimeError("Dump ist leer")
+            if d.get("kind") == "sqlite":
+                if not head.startswith(b"SQLite format 3\x00"):
+                    raise RuntimeError("keine SQLite-Datenbank")
+                if engine.which("sqlite3"):
+                    r = subprocess.run(["sqlite3", tmpf, "PRAGMA integrity_check"], capture_output=True, text=True, timeout=1800)
+                    if r.stdout.strip() != "ok":
+                        raise RuntimeError("SQLite-Prüfung: %s" % (r.stdout.strip() or r.stderr.strip())[:200])
+            elif b"dump" not in head.lower():
+                raise RuntimeError("sieht nicht wie ein SQL-Dump aus")
+            summary["dumps"] += 1
+            job.say("%s: OK – Dump lesbar (%s)" % (label, engine.human(size)))
+        except engine.Cancelled:
+            raise
+        except Exception as ex:  # noqa
+            problems.append("%s: %s" % (label, ex))
+            job.say("%s: FEHLER – %s" % (label, ex), "error")
+        finally:
+            if tmpf:
+                try:
+                    os.unlink(tmpf)
+                except OSError:
+                    pass
+        tick()
+    for d in manifest.get("databases", []):
+        if not d.get("ok"):
+            job.say("Hinweis: Beim Backup schlug der Dump von %s fehl: %s" % (d.get("container") or d.get("source"), d.get("error")), "warn")
+    job.result = summary
+    if problems:
+        raise RuntimeError("Restore-Test fehlgeschlagen: %s" % "; ".join(problems[:3]) + (" …" if len(problems) > 3 else ""))
+    job.say("Restore-Test bestanden.")

@@ -81,6 +81,13 @@ assert "pg1 daten" in open(state + "/restored-pg1").read()
 j = run(lambda j: runs.run_restore_db(j, cfg, name, "/db/gibtsnicht.sql")); assert j.state == "error"
 # Prüfen
 j = run(lambda j: runs.run_verify(j, cfg, name)); assert j.state == "done", j.error
+# Restore-Test: bestehender Lauf, Stichproben, Dump
+cfg["restore_test"] = {"enabled": True, "time": "05:00", "days": [6], "sample": 5, "which": "latest", "read_percent": 100}
+runs.invalidate()
+j = run(lambda j: runs.run_restore_test(j, cfg, name)); assert j.state == "done", j.error
+assert j.result["archives"] == 3 and j.result["dumps"] == 1 and j.result["files_sampled"] >= 3 and not j.result["problems"], j.result
+# ohne Namen: neuestes Backup
+j = run(lambda j: runs.run_restore_test(j, cfg)); assert j.state == "done", j.error
 # Namen werden streng geprüft
 for bad_name in ("../etc", "@lokal/../x", "Tower/2026-01-01_000000", "@unbekannt/2026-01-01_000000"):
     try: runs.parse_name(cfg, bad_name); raise SystemExit("Name akzeptiert: %r" % bad_name)
@@ -129,6 +136,21 @@ assert os.path.exists(out + "/nextcloud/cfg.php") and not os.path.exists(out + "
 # Ziel nicht erreichbar -> verständlicher Fehler
 j = run(lambda j: runs.run_backup(j, dict(cfg, targets=[{"id": "weg", "name": "Weg", "kind": "smb", "enabled": True, "host": "127.0.0.1", "share": "x", "subpath": "", "user": "", "password": "", "smb_version": ""}]), ["flash"]))
 assert j.state == "error" and "Weg" in j.error, j.error
+
+# beschädigtes Repository wird vom Restore-Test erkannt
+t3 = {"id": "kaputt", "name": "Kaputt", "kind": "folder", "enabled": True, "path": os.path.join(root, "ziel3")}
+cfg3 = dict(cfg, targets=[t3])
+j = run(lambda j: runs.run_backup(j, cfg3, ["flash"])); assert j.state == "done", j.error
+runs.invalidate(); n3 = runs.list_runs(cfg3)[0]["name"]
+data_dir = T.repo_dir(t3) + "/data"
+victim = [os.path.join(dp, f) for dp, _, fs in os.walk(data_dir) for f in fs][0]
+blob = bytearray(open(victim, "rb").read()); blob[len(blob) // 2] ^= 0xFF; open(victim, "wb").write(blob)   # ein Byte kippt
+cfg3["restore_test"] = {"sample": 3, "read_percent": 100, "which": "latest"}
+j = run(lambda j: runs.run_restore_test(j, cfg3, n3))
+assert j.state == "error" and "fehlgeschlagen" in j.error, (j.state, j.error)
+assert any("Repository" in p_ for p_ in j.result["problems"]), j.result
+j = run(lambda j: runs.run_restore_test(j, dict(cfg, targets=[])))
+assert j.state == "error" and "kein Backup" in j.error, j.error
 
 shutil.rmtree(root)
 print("RUNS-TESTS OK")

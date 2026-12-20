@@ -147,7 +147,8 @@ def sanitize_config(c):
             "days": [d for d in rt.get("days", []) if d in range(7)],
             "sample": rt["sample"] if isinstance(rt.get("sample"), int) and 1 <= rt["sample"] <= 100 else 10,
             "which": rt.get("which") if rt.get("which") in ("latest", "random") else "latest",
-            "max_deep_gb": rt["max_deep_gb"] if isinstance(rt.get("max_deep_gb"), int) and 1 <= rt["max_deep_gb"] <= 100000 else 50}
+            "max_deep_gb": rt["max_deep_gb"] if isinstance(rt.get("max_deep_gb"), int) and 1 <= rt["max_deep_gb"] <= 100000 else 50,
+            "read_percent": rt["read_percent"] if isinstance(rt.get("read_percent"), int) and 0 <= rt["read_percent"] <= 100 else 5}
     mo = c.get("monitor")
     if isinstance(mo, dict):
         old = cfg.get("monitor", {})
@@ -294,7 +295,13 @@ def scheduler_loop():
                     save_json(STATE_FILE, st)
                     ecfg = effective(cfg)
                     try:
-                        JOBS.start("restoretest", "Geplanter Restore-Test", lambda j, c=ecfg: engine.run_restore_test(j, c))
+                        def scheduled_test(j, c=ecfg):
+                            lst = runs.list_runs(c)
+                            if lst:
+                                runs.run_restore_test(j, c)
+                            else:
+                                engine.run_restore_test(j, c)
+                        JOBS.start("restoretest", "Geplanter Restore-Test", scheduled_test)
                     except engine.Busy:
                         pass
             s = cfg["schedule"]
@@ -571,32 +578,41 @@ class Handler(BaseHTTPRequestHandler):
             with open(fp, "rb") as f:
                 return self._send(200, f.read(), "text/html; charset=utf-8", {
                     "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
+        if path == "target/hostkey" and method == "POST":
+            port = body.get("port") if isinstance(body.get("port"), int) else 22
+            return self._send(200, {"keys": T.scan_host_key(str(body.get("host", "")).strip(), port)})
         if path == "target/test" and method == "POST":
             old = {t["id"]: t for t in raw.get("targets", [])}
             t = dict(body.get("target") or {})
             t["id"] = t.get("id") if T.ID_RE.match(str(t.get("id", ""))) else "test"
             new = T.sanitize(t, old.get(t["id"]))
             import resticeng
+            info = {"ok": True, "path": T.describe(new), "repo": "new"}
             try:
-                base = T.base_path(new)
-                os.makedirs(base, exist_ok=True)
+                url, env = T.repo_spec(new, CONFIG_DIR, create=True)
             except OSError as e:
                 raise ValueError("Ordner nicht beschreibbar: %s" % e)
             except Exception as e:  # noqa
                 raise ValueError("Verbindung fehlgeschlagen: %s" % e)
-            if not os.access(base, os.W_OK):
-                raise ValueError("Der Ordner ist nicht beschreibbar.")
-            info = {"ok": True, "path": T.describe(new), **engine.disk_usage(base), "repo": "new"}
-            repo = resticeng.Repo(os.path.join(base, T.REPO_DIR), runs.passfile(), cache_dir=os.path.join(CONFIG_DIR, "cache", "test"))
+            if new["kind"] in T.LOCAL:
+                base = os.path.dirname(url)
+                if not os.access(base, os.W_OK):
+                    raise ValueError("Der Ordner ist nicht beschreibbar.")
+                info.update(engine.disk_usage(base))
+            repo = resticeng.Repo(url, runs.passfile(), env=env, cache_dir=os.path.join(CONFIG_DIR, "cache", "test"))
             try:
                 if repo.exists():
                     info["repo"] = "exists"
                     info["runs"] = len(resticeng.complete_runs(repo.snapshots()))
+                elif new["kind"] not in T.LOCAL:
+                    # Schreibrecht prüfen: Repository wirklich anlegen und sofort wieder entfernen geht nicht – daher init
+                    repo.init()
+                    info["repo"] = "created"
             except resticeng.ResticError as e:
                 if e.kind == "password":
                     info["repo"] = "wrong-password"
                 else:
-                    raise ValueError("Repository nicht lesbar: %s" % e)
+                    raise ValueError("Verbindung fehlgeschlagen: %s" % e)
             return self._send(200, info)
         if path == "crypto/emergency" and method == "GET":
             return self._send(200, {"exists": runs.emergency_exists(), "password": runs.has_passfile()})
@@ -720,7 +736,7 @@ class Handler(BaseHTTPRequestHandler):
                 if name or (newest and (not legacy or newest[0]["created"] >= (legacy[0].get("created") or ""))):
                     name = name or max(newest, key=lambda b: b["created"])["name"]
                     runs.parse_name(cfg, name)
-                    job = JOBS.start("restoretest", "Restore-Test", lambda j: runs.run_verify(j, cfg, name))
+                    job = JOBS.start("restoretest", "Restore-Test", lambda j: runs.run_restore_test(j, cfg, name))
                     return self._send(200, job.snapshot())
             if name:
                 engine.resolve_backup(cfg, name)
@@ -809,6 +825,17 @@ def target_status(t):
     res = {"id": t["id"], "name": t["name"], "kind": t["kind"], "path": T.describe(t),
            "share": T.describe(t) if t["kind"] != "folder" else None, "exists": False, "writable": False, "error": None,
            "free": 0, "total": 0}
+    if t["kind"] not in T.LOCAL:
+        c2 = _tstat_cache.get(t["id"] + ":remote")
+        if c2 and now - c2[0] < 300:
+            return c2[1]
+        res.update({"exists": True, "writable": True, "share": T.describe(t)})
+        try:
+            runs.open_repo(t, create=False).exists()
+        except Exception as e:  # noqa
+            res["error"] = str(e)
+        _tstat_cache[t["id"] + ":remote"] = (now, res)
+        return res
     try:
         base = T.base_path(t)
         res["exists"] = os.path.isdir(base)

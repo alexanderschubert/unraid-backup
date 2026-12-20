@@ -251,6 +251,38 @@ class Repo:
         _check_id(snapshot)
         return self.run("dump", snapshot, path, timeout=timeout)
 
+    def sample_files(self, job, snapshot, n, max_size=64 << 20, max_entries=300000):
+        """Zufällige reguläre Dateien aus einem Snapshot (Reservoir-Auswahl über `restic ls`) -> [(pfad, größe)], Anzahl Einträge."""
+        import random
+        _check_id(snapshot)
+        p = self._popen(job, "ls", "--json", snapshot)
+        sample, seen, entries = [], 0, 0
+        for raw in iter(p.stdout.readline, b""):
+            if job:
+                job.check()
+            try:
+                m = json.loads(raw)
+            except ValueError:
+                continue
+            if m.get("type") != "file" or not m.get("path"):
+                continue
+            entries += 1
+            size, path = m.get("size", 0), m["path"]
+            if 0 < size <= max_size and not any(ch in path for ch in "*?[]\\"):
+                seen += 1
+                if len(sample) < n:
+                    sample.append((path, size))
+                else:
+                    j = random.randrange(seen)
+                    if j < n:
+                        sample[j] = (path, size)
+            if entries >= max_entries:
+                p.kill()
+                break
+        p.stdout.close()
+        p.wait()
+        return sample, entries
+
     def dump_stream(self, job, snapshot, path):
         """Startet `restic dump` und gibt den Prozess zurück (stdout = Inhalt). Aufrufer liest und wartet."""
         _check_id(snapshot)
