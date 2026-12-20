@@ -60,6 +60,7 @@ code{background:var(--panel2);padding:1px 6px;border-radius:6px}
 .brand small{display:block;color:var(--muted);font-size:12px;max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .logo-tile{width:42px;height:42px;border-radius:13px;display:grid;place-items:center;flex:none;
   background:linear-gradient(135deg,var(--accent),var(--accent2));box-shadow:0 6px 18px color-mix(in srgb,var(--accent) 40%,transparent)}
+.logo-img{width:42px;height:42px;border-radius:13px;flex:none;box-shadow:0 6px 18px color-mix(in srgb,var(--accent) 40%,transparent)}
 .logo{width:24px;height:24px;fill:none;stroke:#fff;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
 nav{display:flex;flex-direction:column;gap:3px}
 nav a{display:flex;gap:12px;align-items:center;padding:10px 12px;border-radius:12px;color:var(--muted);cursor:pointer;

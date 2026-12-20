@@ -1,3 +1,5 @@
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/logo/horizontal-dunkel.png"><img src="assets/logo/horizontal-hell.png" alt="Unraid Backup" width="520"></picture></p>
+
 # Unraid Backup
 
 Komplett-Backup und Wiederherstellung für Unraid mit moderner Web-GUI – auch als bootbares Rescue-System für Ventoy/USB.
