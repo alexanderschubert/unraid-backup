@@ -68,6 +68,8 @@ def default_config():
         "retention": 7,
         "stop_containers": True,
         "stop_vms": False,
+        # Datenbank-Dumps (Postgres/MariaDB-Container, optional SQLite-Dateien in Appdata)
+        "db_dumps": {"enabled": True, "sqlite": False, "skip": []},
         "notify": {"on_success": True, "on_error": True, "targets": []},
         # Verschlüsselung mit age: nur der öffentliche Schlüssel liegt auf dem Server
         "encryption": {"enabled": False, "recipient": ""},
@@ -649,6 +651,10 @@ def list_backups(cfg):
                 "created": m.get("created"), "unraid_version": m.get("unraid_version"),
                 "items": [{"id": i["id"], "bytes_stored": i.get("bytes_stored", 0)} for i in m.get("items", [])],
                 "encrypted": any(i.get("encrypted") for i in m.get("items", [])),
+                "databases": [{"kind": d.get("kind"), "name": d.get("container") or os.path.basename(d.get("source", "")),
+                               "ok": bool(d.get("ok")), "file": d.get("file"), "error": d.get("error"),
+                               "bytes": d.get("bytes_stored", 0), "encrypted": bool(d.get("encrypted"))}
+                              for d in m.get("databases", [])],
                 "size": sum(i.get("bytes_stored", 0) for i in m.get("items", [])),
             })
     out.sort(key=lambda b: b["ts"], reverse=True)
@@ -723,6 +729,7 @@ def run_backup(job, cfg, item_ids, selection=None):
         time.sleep(1)       # gleicher Sekundenstempel -> auf die nächste Sekunde warten
     os.makedirs(part, exist_ok=True)
     comp_cmd, ext = compressor(cfg.get("compression", "zstd"))
+    comp_ext = ext[len(".tar"):]      # ".zst" | ".gz" | ""
     enc_cfg = cfg.get("encryption") or {}
     recipient = enc_cfg.get("recipient") if enc_cfg.get("enabled") else None
     if recipient:
@@ -745,7 +752,15 @@ def run_backup(job, cfg, item_ids, selection=None):
     ids = {i["id"] for i in items}
     stopped_c, stopped_v = [], []
     manifest_items = []
+    db_entries = []
     try:
+        dbc = cfg.get("db_dumps") or {}
+        if dbc.get("enabled") and "appdata" in ids:
+            import dbdump
+            job.step = "Datenbanken sichern"
+            app_item = next(i for i in items if i["id"] == "appdata")
+            db_entries = dbdump.dump_all(job, os.path.join(part, "db"), comp_cmd, comp_ext,
+                                         recipient, dbc, app_item["path"])
         if cfg.get("stop_containers") and ids & {"appdata", "dockerimg"}:
             job.step = "Container stoppen"
             stopped_c = stop_containers(job)
@@ -824,6 +839,8 @@ def run_backup(job, cfg, item_ids, selection=None):
                     "unraid_version": unraid_version(), "items": manifest_items, "inventory": inv}
         if recipient:
             manifest["encryption"] = {"scheme": "age", "recipient": recipient}
+        if db_entries:
+            manifest["databases"] = db_entries
         with open(os.path.join(part, "manifest.json"), "w") as f:
             json.dump(manifest, f, indent=2)
         try:
@@ -934,10 +951,42 @@ def _restore(job, cfg, bdir, manifest, by_id, selections, keyfile):
     job.say("Wiederherstellung abgeschlossen. Siehe Anleitung für die nächsten Schritte.")
 
 
+def run_restore_db(job, cfg, name, file, key_text=None, target=None):
+    """Spielt einen einzelnen Datenbank-Dump aus dem Backup zurück."""
+    import dbdump
+    bdir = resolve_backup(cfg, name)
+    manifest = load_manifest(cfg, name)
+    entry = next((d for d in manifest.get("databases", []) if d.get("file") == file and d.get("ok")), None)
+    if not entry:
+        raise RuntimeError("Dump nicht gefunden.")
+    keyfile = None
+    if entry.get("encrypted"):
+        if not key_text or "AGE-SECRET-KEY-" not in key_text:
+            raise RuntimeError("Dieser Dump ist verschlüsselt – bitte den privaten Schlüssel angeben.")
+        base_dir = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
+        fd, keyfile = tempfile.mkstemp(prefix="ubkey-", dir=base_dir)
+        with os.fdopen(fd, "w") as kf:
+            kf.write(key_text.strip() + "\n")
+        os.chmod(keyfile, 0o600)
+    try:
+        job.step = "Stelle Datenbank wieder her: %s" % (entry.get("container") or entry.get("source"))
+        job.say("Spiele %s ein …" % entry["file"])
+        dbdump.restore_dump(job, bdir, entry, keyfile, decompressor(entry["file"]), target)
+        job.progress = 100
+        job.say("Datenbank wiederhergestellt.")
+    finally:
+        if keyfile:
+            try:
+                os.unlink(keyfile)
+            except OSError:
+                pass
+
+
 def run_verify(job, cfg, name):
     bdir = resolve_backup(cfg, name)
     manifest = load_manifest(cfg, name)
-    items = manifest["items"]
+    items = list(manifest["items"]) + [dict(d, id="db:" + (d.get("container") or os.path.basename(d.get("source", "")))) 
+                                       for d in manifest.get("databases", []) if d.get("ok")]
     bad = 0
     grand = sum(i.get("bytes_stored", 0) for i in items) or 1
     base = 0

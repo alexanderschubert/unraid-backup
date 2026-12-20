@@ -68,7 +68,7 @@ jobs:
           for _ in $(seq 1 20); do curl -fsS http://localhost:8787/api/status >/dev/null 2>&1 && break; sleep 1; done
           st="$(curl -fsS http://localhost:8787/api/status)" || fehler "Server antwortet nicht"
           echo "$st" | head -c 600; echo
-          for t in zstd tar age mount.cifs mount.nfs smbclient; do
+          for t in zstd tar age sqlite3 mount.cifs mount.nfs smbclient; do
             docker exec probe sh -c "command -v $t" >/dev/null || fehler "Werkzeug fehlt: $t"
           done
           curl -fsS http://localhost:8787/ | grep -q 'Unraid Backup' || fehler "Oberfläche fehlt"

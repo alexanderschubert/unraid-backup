@@ -447,6 +447,19 @@ const PAGES = {
               h("div", { class: "row", style: "flex-wrap:nowrap" }, h("input", { type: "text", value: i.source, oninput: (e) => { p.target = e.target.value; } }),
                 h("button", { class: "btn sm", onclick: (e) => pickFolder(p.target, (v) => { p.target = v; e.target.closest("td").querySelector("input").value = v; }) }, "…"))));
         }))),
+        (m.databases && m.databases.length) ? h("div", {},
+          h("h3", { style: "margin-top:18px" }, "Datenbank-Dumps"),
+          h("table", {}, h("tbody", {}, m.databases.map((d) => {
+            const nm = d.container || (d.source || "").split("/").pop();
+            return h("tr", {},
+              h("td", {}, h("b", {}, nm), h("span", { class: "pill", style: "margin-left:8px" }, d.kind),
+                d.encrypted ? h("span", { class: "pill ok", style: "margin-left:6px" }, "🔒") : null,
+                h("div", { class: "muted" }, d.ok ? fmtBytes(d.bytes_stored) + " gespeichert" : "Dump fehlgeschlagen: " + (d.error || "unbekannt")),
+                d.kind === "sqlite" ? h("div", { class: "muted" }, d.source) : null),
+              h("td", { style: "text-align:right" }, d.ok ? h("button", { class: "btn sm", onclick: () => confirmRestoreDb(name, d) }, "Einspielen…") : null));
+          }))),
+          h("div", { class: "muted", style: "margin-top:4px;font-size:12.5px" },
+            "SQL-Dumps werden in den laufenden Container eingespielt (am besten in eine frische, leere Datenbank). SQLite-Dateien ersetzen das Original, das als .pre-restore-… erhalten bleibt.")) : null,
         h("h3", { style: "margin-top:18px" }, "Inhalt zum Zeitpunkt des Backups"),
         group("Container", inv.containers), group("Plugins", inv.plugins), group("VMs", inv.vms), group("Docker-Templates", inv.templates),
         h("div", { class: "row", style: "margin-top:16px" }, h("span", { class: "spacer" }),
@@ -644,7 +657,9 @@ const PAGES = {
           h("div", { class: "field" }, h("label", { class: "f" }, "Backups behalten (0 = alle)"),
             h("input", { type: "number", min: 0, max: 365, value: c.retention, oninput: (e) => { c.retention = parseInt(e.target.value || "0", 10); } })),
           sw("Container vor Backup stoppen", "Konsistente Datenbanken; Container werden danach wieder gestartet.", "stop_containers"),
-          sw("VMs vor Backup herunterfahren", "Für konsistente VM-Disks. VMs werden danach wieder gestartet.", "stop_vms")),
+          sw("VMs vor Backup herunterfahren", "Für konsistente VM-Disks. VMs werden danach wieder gestartet.", "stop_vms"),
+          sw("Datenbanken als Dump sichern", "PostgreSQL- und MariaDB/MySQL-Container werden vor dem Backup per Dump gesichert (konsistent, auch bei laufendem Container).", "enabled", c.db_dumps),
+          sw("SQLite-Dateien in Appdata mitsichern", "Sucht .db/.sqlite-Dateien und sichert sie per sqlite3-Backup. Kann bei großem Appdata (z. B. Plex) dauern.", "sqlite", c.db_dumps)),
         h("div", { class: "card" }, h("h2", {}, "Zeitplan"),
           sw("Automatisch sichern", "Läuft nur, solange dieser Dienst läuft.", "enabled", c.schedule),
           h("div", { class: "field" }, h("label", { class: "f" }, "Uhrzeit"),
@@ -742,6 +757,26 @@ function confirmRestore(name, sel, encrypted) {
       h("div", { class: "field", style: "margin-top:16px" }, h("label", { class: "f" }, "Tippe WIEDERHERSTELLEN zur Bestätigung"),
         h("input", { type: "text", oninput: (e) => { typed = e.target.value; upd(); } })),
       h("div", { class: "row" }, h("span", { class: "spacer" }), h("button", { class: "btn", onclick: close }, "Abbrechen"), go));
+  });
+}
+
+function confirmRestoreDb(name, d) {
+  modal((box, close) => {
+    let key = "", target = d.source || "";
+    const nm = d.container || (d.source || "").split("/").pop();
+    const keyArea = h("textarea", { rows: 3, placeholder: "AGE-SECRET-KEY-1…", class: "mono", oninput: (e) => { key = e.target.value; } });
+    box.append(h("h2", {}, "Datenbank einspielen"),
+      h("div", { class: "notice warn" }, d.kind === "sqlite"
+        ? "Die Datei wird ersetzt; die vorhandene bleibt als .pre-restore-… erhalten. Der zugehörige Container sollte gestoppt sein."
+        : `Der Dump wird in den laufenden Container „${nm}“ eingespielt. Bestehende Daten gleichen Namens können überschrieben oder ergänzt werden.`),
+      d.kind === "sqlite" ? h("div", { class: "field" }, h("label", { class: "f" }, "Zielpfad"),
+        h("input", { type: "text", value: target, oninput: (e) => { target = e.target.value; } })) : null,
+      d.encrypted ? h("div", { class: "field" }, h("label", { class: "f" }, "🔒 Privater Schlüssel"), keyArea) : null,
+      h("div", { class: "row" }, h("span", { class: "spacer" }), h("button", { class: "btn", onclick: close }, "Abbrechen"),
+        h("button", { class: "btn danger solid", onclick: guard(async () => {
+          await api("POST", "restore/db/start", { backup: name, file: d.file, confirm: true, key: d.encrypted ? key : undefined, target: d.kind === "sqlite" ? target : undefined });
+          key = ""; close(); S.dismissed = null; S.jobOpen = true; S.logNext = 0; S.logLines = []; pollJob();
+        }) }, "Jetzt einspielen")));
   });
 }
 

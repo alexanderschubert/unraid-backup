@@ -42,7 +42,7 @@ def load_config():
     try:
         with open(CONFIG_FILE) as f:
             saved = json.load(f)
-        for k in ("destination", "compression", "retention", "stop_containers", "stop_vms", "schedule", "notify", "encryption"):
+        for k in ("destination", "compression", "retention", "stop_containers", "stop_vms", "schedule", "notify", "encryption", "db_dumps"):
             if k in saved:
                 cfg[k] = saved[k]
         if isinstance(saved.get("share"), dict):
@@ -111,6 +111,10 @@ def sanitize_config(c):
         if on and not rec:
             raise ValueError("Zum Aktivieren der Verschlüsselung fehlt der öffentliche Schlüssel")
         cfg["encryption"] = {"enabled": on, "recipient": rec}
+    dbd = c.get("db_dumps")
+    if isinstance(dbd, dict):
+        cfg["db_dumps"] = {"enabled": bool(dbd.get("enabled")), "sqlite": bool(dbd.get("sqlite")),
+                           "skip": [n for n in dbd.get("skip", []) if isinstance(n, str) and re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$", n)][:50]}
     nt = c.get("notify")
     if isinstance(nt, dict):
         old = {t.get("id"): t for t in cfg["notify"].get("targets", [])}
@@ -580,6 +584,21 @@ class Handler(BaseHTTPRequestHandler):
                 if not engine.which("age"):
                     raise ValueError("'age' ist nicht installiert")
             job = JOBS.start("restore", "Wiederherstellung", lambda j: engine.run_restore(j, cfg, name, sels, key))
+            return self._send(200, job.snapshot())
+        if path == "restore/db/start" and method == "POST":
+            if body.get("confirm") is not True:
+                raise ValueError("Bestätigung fehlt")
+            name, file = body["backup"], str(body["file"])
+            engine.resolve_backup(cfg, name)
+            ent = next((d for d in engine.load_manifest(cfg, name).get("databases", []) if d.get("file") == file and d.get("ok")), None)
+            if not ent:
+                raise ValueError("Dump nicht gefunden")
+            key = body.get("key") if isinstance(body.get("key"), str) else None
+            if ent.get("encrypted") and (not key or "AGE-SECRET-KEY-" not in key):
+                raise ValueError("Dieser Dump ist verschlüsselt – bitte den privaten Schlüssel angeben.")
+            target = body.get("target") if isinstance(body.get("target"), str) and body["target"].startswith("/") else None
+            job = JOBS.start("restore", "Datenbank-Wiederherstellung",
+                             lambda j: engine.run_restore_db(j, cfg, name, file, key, target))
             return self._send(200, job.snapshot())
         if path == "verify/start" and method == "POST":
             name = body["backup"]
