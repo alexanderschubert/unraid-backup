@@ -599,7 +599,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not os.access(base, os.W_OK):
                     raise ValueError("Der Ordner ist nicht beschreibbar.")
                 info.update(engine.disk_usage(base))
-            repo = resticeng.Repo(url, runs.passfile(), env=env, cache_dir=os.path.join(CONFIG_DIR, "cache", "test"))
+            repo = resticeng.Repo(url, runs.passfile_for(new), env=env, cache_dir=os.path.join(CONFIG_DIR, "cache", "test"))
             try:
                 if repo.exists():
                     info["repo"] = "exists"

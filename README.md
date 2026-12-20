@@ -163,9 +163,9 @@ sh /pfad/zum/ventoy-stick/app/run-rescue.sh
 
 1. Frischen Unraid-Stick mit dem offiziellen USB Creator erstellen.
 2. Vom Rescue-Stick booten, im Browser öffnen.
-3. **Einstellungen**: Backup-Ziel = deine Netzwerk-Freigabe eintragen, „Verbindung testen“, speichern.
+3. **Einstellungen → Backup-Ziele**: dein Ziel anlegen (Freigabe, SFTP, S3 oder eingebundene Platte), „Verbindung testen“. Liegt dort ein Repository mit anderem Passwort (das ist nach einer Neuinstallation immer so), trägst du das **Backup-Passwort oder den Notfallschlüssel** ein. Das Rescue-System enthält restic und rclone.
 4. **Laufwerke**: den neuen Unraid-Stick (Label `UNRAID`) einbinden.
-5. **Wiederherstellen**: Backup wählen → „Unraid-Stick“ → Ziel = eingebundener Stick (`/mnt/ub/<name>`), *Nur Konfiguration*.
+5. **Wiederherstellen**: Backup wählen → „Unraid-Stick“ → Ziel = eingebundener Stick (`/mnt/ub/<name>`), *Nur Konfiguration*. (Ältere Archive erscheinen als „Altformat“ und lassen sich genauso zurückspielen.)
 6. Mit dem neuen Stick Unraid starten, Array starten.
 7. Appdata/VMs zurückspielen (Container-Modus von hier aus) und Container über
    *Apps → Previous Apps* neu installieren.

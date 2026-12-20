@@ -24,7 +24,7 @@ Verschlüsselung: restic (AES-256, Poly1305). **Backup-Passwort** liegt in `/con
 - [x] Backup (mehrere Ziele), Wiederherstellen (ganz/einzelne Ordner), Datenbank-Dumps (Backup und Einspielen), Prüfen, Löschen, Aufbewahrung, Zeitplan/Benachrichtigung/Ping
 - [x] S3 und SFTP (über rclone, mit festgelegter Server-Identität) als Ziele
 - [x] Restore-Test für restic-Läufe (check mit Anteil der Daten, Stichproben-Restore, Dump-Prüfung)
-- [ ] Rescue-ISO mit restic
+- [x] Rescue-ISO mit restic und rclone (festgelegte Versionen); Passwort/Notfallschlüssel je Ziel eintragbar (`repo_password`)
 - [ ] neue Oberfläche, Einrichtungsassistent, Notfallschlüssel
 - [ ] OneDrive/Google Drive (rclone)
 - [ ] Restore-Programm für Mac/Windows

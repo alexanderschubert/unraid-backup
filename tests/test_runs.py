@@ -152,5 +152,17 @@ assert any("Repository" in p_ for p_ in j.result["problems"]), j.result
 j = run(lambda j: runs.run_restore_test(j, dict(cfg, targets=[])))
 assert j.state == "error" and "kein Backup" in j.error, j.error
 
+# Repository mit fremdem Passwort (z. B. von einer früheren Installation): ohne Passwort Fehler, mit eigenem Passwort lesbar
+t4 = {"id": "fremd", "name": "Fremd", "kind": "folder", "enabled": True, "path": os.path.join(root, "ziel4")}
+os.makedirs(T.repo_dir(t4, create=True)); open(root + "/fremdpw", "w").write("altes-passwort\n")
+R.Repo(T.repo_dir(t4), root + "/fremdpw", cache_dir=os.path.join(root, "c4")).init()
+try: runs.open_repo(t4, create=False).exists(); raise SystemExit("fremdes Repository ohne Passwort geöffnet")
+except R.ResticError as e: assert e.kind == "password"
+t4p = T.sanitize(dict(t4, repo_password="altes-passwort"))
+assert t4p["repo_password"] == "altes-passwort" and "repo_password" not in T.public(t4p) and T.public(t4p)["has_repo_password"]
+assert T.sanitize(dict(t4, repo_password=""), t4p)["repo_password"] == "altes-passwort"
+assert runs.open_repo(t4p, create=False).exists()
+assert oct(os.stat(cfgdir + "/pw/fremd").st_mode & 0o777) == "0o600"
+j = run(lambda j: runs.run_backup(j, dict(cfg, targets=[t4p]), ["flash"])); assert j.state == "done", j.error     # Backup in das fremde Repository
 shutil.rmtree(root)
 print("RUNS-TESTS OK")
