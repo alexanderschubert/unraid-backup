@@ -570,6 +570,34 @@ const PAGES = {
           }) }, "Testnachricht senden") : null));
     };
     drawNotify();
+    const MTYPES = { healthchecks: "Healthchecks.io (oder kompatibel)", kuma: "Uptime Kuma (Push-Monitor)", url: "Einfache URL (GET nach Erfolg)" };
+    const MHINT = {
+      healthchecks: "Ping-URL der Prüfung, z. B. https://hc-ping.com/<uuid>. Sendet Start, Erfolg und Fehler; bleibt der Ping zur erwarteten Zeit aus, schlägt Healthchecks Alarm.",
+      kuma: "Push-URL des Monitors (Typ „Push“), z. B. http://kuma:3001/api/push/<token>. Setze das Heartbeat-Intervall auf etwas über dem Backup-Abstand.",
+      url: "Wird nach jedem erfolgreichen Backup einmal aufgerufen. Fehler werden nicht gemeldet – dafür sorgt das Ausbleiben des Aufrufs.",
+    };
+    const mBox = h("div", {});
+    const drawMon = () => {
+      const m = c.monitor;
+      mBox.replaceChildren(
+        sw("Ping-Überwachung aktiv", "Meldet jedes Backup an einen Überwachungsdienst – und schlägt Alarm, wenn ein geplantes Backup ausbleibt (Rechner aus, Container tot, Zeitplan kaputt).", "enabled", m),
+        h("div", { class: "field" }, h("label", { class: "f" }, "Dienst"),
+          h("select", { onchange: (e) => { m.type = e.target.value; drawMon(); } },
+            Object.entries(MTYPES).map(([v, l]) => h("option", { value: v, selected: m.type === v }, l)))),
+        h("div", { class: "field" }, h("label", { class: "f" }, "Ping-URL"),
+          h("input", { type: "text", class: "mono", autocomplete: "off", value: m.url || "",
+            placeholder: m.has_url ? "gespeichert (" + m.host + ") – leer lassen zum Beibehalten" : "https://…",
+            oninput: (e) => { m.url = e.target.value; } }),
+          h("div", { class: "muted", style: "margin-top:6px;font-size:12.5px" }, MHINT[m.type])),
+        h("div", { class: "row" },
+          h("button", { class: "btn", onclick: guard(async () => {
+            await api("POST", "monitor/test", { type: m.type, url: m.url || undefined });
+            toast("Testping gesendet ✔");
+          }) }, "Testping senden"),
+          m.has_url ? h("button", { class: "btn sm danger", onclick: () => { m.clear_url = true; m.has_url = false; m.url = ""; m.enabled = false; drawMon(); toast("URL wird beim Speichern entfernt"); } }, "URL entfernen") : null,
+          h("span", { class: "muted" }, "Healthchecks: schreibt nur ins Log. Kuma: setzt den Monitor auf „up“.")));
+    };
+    drawMon();
     const encBox = h("div", {});
     const saveEnc = guard(async () => {
       S.config = await api("PUT", "config", { encryption: c.encryption });
@@ -669,6 +697,7 @@ const PAGES = {
               onchange: (e) => { const s = new Set(c.schedule.days); e.target.checked ? s.add(d) : s.delete(d); c.schedule.days = [...s].sort(); } }), h("span", {}, n))))))),
       h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Verschlüsselung"), encBox),
       h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Benachrichtigungen"), nBox),
+      h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Ping-Überwachung"), mBox),
       h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Quellen"), itemsBox));
   },
 

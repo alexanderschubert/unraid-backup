@@ -42,7 +42,7 @@ def load_config():
     try:
         with open(CONFIG_FILE) as f:
             saved = json.load(f)
-        for k in ("destination", "compression", "retention", "stop_containers", "stop_vms", "schedule", "notify", "encryption", "db_dumps"):
+        for k in ("destination", "compression", "retention", "stop_containers", "stop_vms", "schedule", "notify", "encryption", "db_dumps", "monitor"):
             if k in saved:
                 cfg[k] = saved[k]
         if isinstance(saved.get("share"), dict):
@@ -115,6 +115,18 @@ def sanitize_config(c):
     if isinstance(dbd, dict):
         cfg["db_dumps"] = {"enabled": bool(dbd.get("enabled")), "sqlite": bool(dbd.get("sqlite")),
                            "skip": [n for n in dbd.get("skip", []) if isinstance(n, str) and re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$", n)][:50]}
+    mo = c.get("monitor")
+    if isinstance(mo, dict):
+        old = cfg.get("monitor", {})
+        url = str(mo.get("url", "")).strip()[:500] or old.get("url", "")
+        typ = mo.get("type") if mo.get("type") in notify.MONITOR_TYPES else "healthchecks"
+        if mo.get("clear_url"):
+            url = ""
+        if url and not url.startswith(("http://", "https://")):
+            raise ValueError("Ping-URL muss mit http:// oder https:// beginnen")
+        if mo.get("enabled") and not url:
+            raise ValueError("Zum Aktivieren der Überwachung fehlt die Ping-URL")
+        cfg["monitor"] = {"enabled": bool(mo.get("enabled")), "type": typ, "url": url}
     nt = c.get("notify")
     if isinstance(nt, dict):
         old = {t.get("id"): t for t in cfg["notify"].get("targets", [])}
@@ -157,7 +169,30 @@ def sanitize_config(c):
 # --------------------------------------------------------------------------
 # Benachrichtigungen
 # --------------------------------------------------------------------------
+def monitor_ping(job, event, message=""):
+    """Ping-Überwachung nur für Backups (nicht für Restore/Prüfung)."""
+    mon = load_config().get("monitor", {})
+    if job.kind != "backup" or not mon.get("enabled") or not mon.get("url"):
+        return
+    try:
+        notify.ping(mon, event, message)
+    except Exception as e:  # noqa
+        job.say("Ping-Überwachung fehlgeschlagen (%s): %s" % (event, e), "warn")
+
+
+def on_job_started(job):
+    monitor_ping(job, "start", "Backup gestartet auf %s" % engine.hostname())
+
+
 def on_job_finished(job):
+    if job.kind == "backup" and job.state in ("done", "error", "cancelled"):
+        if job.state == "done":
+            res = job.result or {}
+            monitor_ping(job, "success", "Backup OK auf %s%s" % (
+                engine.hostname(), (", " + engine.human(res["bytes"])) if res.get("bytes") else ""))
+        else:
+            monitor_ping(job, "fail", "Backup %s auf %s: %s" % (
+                "abgebrochen" if job.state == "cancelled" else "fehlgeschlagen", engine.hostname(), job.error or ""))
     n = load_config().get("notify", {})
     if not n.get("targets") or job.state not in ("done", "error"):
         return
@@ -183,6 +218,7 @@ def on_job_finished(job):
 
 
 JOBS.on_finish = on_job_finished
+JOBS.on_start = on_job_started
 
 
 # --------------------------------------------------------------------------
@@ -325,6 +361,10 @@ def effective(cfg, strict=True):
 def public_config(cfg):
     out = json.loads(json.dumps(cfg))
     out["share"]["has_password"] = bool(out["share"].pop("password", ""))
+    mon = out.get("monitor", {})
+    u = mon.pop("url", "")      # enthält meist ein Geheimnis (UUID/Token) -> nur Host anzeigen
+    mon["has_url"] = bool(u)
+    mon["host"] = re.sub(r"^https?://([^/?#]+).*$", r"\1", u) if u else ""
     for t in out["notify"]["targets"]:
         for k in notify.SECRETS:
             if k in t:
@@ -511,6 +551,19 @@ class Handler(BaseHTTPRequestHandler):
             res = notify.send_all(targets, "🔔 Unraid Backup – Testnachricht",
                                   "Wenn du das liest, funktioniert die Benachrichtigung auf %s." % engine.hostname(), "ok")
             return self._send(200, {"results": [{"name": n, "error": e} for n, e in res]})
+        if path == "monitor/test" and method == "POST":
+            mon = dict(raw.get("monitor", {}))
+            if body.get("type") in notify.MONITOR_TYPES:
+                mon["type"] = body["type"]
+            if isinstance(body.get("url"), str) and body["url"].strip():
+                mon["url"] = body["url"].strip()
+            if not mon.get("url"):
+                raise ValueError("Keine Ping-URL eingetragen")
+            try:
+                notify.ping(mon, "log", "Testping von Unraid Backup (%s)" % engine.hostname())
+            except Exception as e:  # noqa
+                raise ValueError("Ping fehlgeschlagen: %s" % e)
+            return self._send(200, {"ok": True})
         if path == "backup/profile" and method == "GET":
             bdir = engine.resolve_backup(effective(raw), q["name"][0])
             fp = os.path.join(bdir, "steckbrief.html")

@@ -308,5 +308,51 @@ if engine.which("age"):
 os.environ["PATH"] = oldpath
 print("Datenbank-Dumps OK")
 
+# ---- Ping-Überwachung ----
+import threading, http.server, urllib.parse
+import notify
+hits = []
+class H(http.server.BaseHTTPRequestHandler):
+    def _h(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        hits.append((self.command, self.path, self.rfile.read(n).decode() if n else ""))
+        self.send_response(200); self.end_headers(); self.wfile.write(b"OK")
+    do_GET = do_POST = _h
+    def log_message(self, *a): pass
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+base = "http://127.0.0.1:%d" % port
+hc = {"type": "healthchecks", "url": base + "/ping/abc-123/"}
+notify.ping(hc, "start"); notify.ping(hc, "success", "fertig"); notify.ping(hc, "fail", "kaputt"); notify.ping(hc, "log", "test")
+assert [(h[0], h[1]) for h in hits] == [("POST", "/ping/abc-123/start"), ("POST", "/ping/abc-123"), ("POST", "/ping/abc-123/fail"), ("POST", "/ping/abc-123/log")], hits
+assert hits[2][2] == "kaputt"
+del hits[:]
+ku = {"type": "kuma", "url": base + "/api/push/tok?ping="}
+notify.ping(ku, "start"); notify.ping(ku, "success", "ok ä"); notify.ping(ku, "fail", "boom")
+assert len(hits) == 2 and "status=up" in hits[0][1] and "status=down" in hits[1][1] and "msg=boom" in hits[1][1], hits
+assert hits[0][1].startswith("/api/push/tok?ping=&status=up")
+del hits[:]
+un = {"type": "url", "url": base + "/x"}
+notify.ping(un, "start"); notify.ping(un, "fail", "x"); notify.ping(un, "success")
+assert [h[1] for h in hits] == ["/x"], hits
+for bad in ({"type": "url", "url": "ftp://x"}, {"type": "healthchecks", "url": ""}, {"type": "nope", "url": base}):
+    try: notify.ping(bad, "success"); raise SystemExit("sollte scheitern: %r" % bad)
+    except ValueError: pass
+# nicht erreichbar -> Exception (nach Wiederholungen)
+try: notify.ping({"type": "url", "url": "http://127.0.0.1:1/x"}, "success"); raise SystemExit("sollte scheitern")
+except SystemExit: raise
+except Exception: pass
+# JobManager-Hooks: start vor, finish nach dem Lauf; Fehler im Hook stören nicht
+ev = []
+m2 = engine.JobManager()
+m2.on_start = lambda j: ev.append("start:" + j.kind)
+m2.on_finish = lambda j: (ev.append("finish:" + j.state), 1 / 0)
+j2 = m2.start("backup", "t", lambda j: None)
+while j2.state == "running": time.sleep(0.05)
+time.sleep(0.3)
+assert "start:backup" in ev and "finish:done" in ev, ev
+srv.shutdown()
+print("Ping-Überwachung OK")
+
 shutil.rmtree(root)
 print("ALLE TESTS OK")
