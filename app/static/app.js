@@ -797,12 +797,14 @@ const PAGES = {
     const itemsBox = h("div", {});
     const drawItems = () => itemsBox.replaceChildren(h("table", {}, h("tbody", {}, c.items.map((it, ix) => h("tr", {},
       h("td", { style: "width:36px" }, h("input", { type: "checkbox", checked: it.enabled, title: "Standardmäßig sichern", onchange: (e) => { it.enabled = e.target.checked; } })),
-      h("td", {}, h("input", { type: "text", value: it.label, oninput: (e) => { it.label = e.target.value; } }),
-        h("div", { class: "row", style: "margin-top:8px;flex-wrap:nowrap" }, h("input", { type: "text", class: "mono", value: it.path, oninput: (e) => { it.path = e.target.value; } }),
+      h("td", {}, it.builtin ? h("div", { style: "font-weight:650;padding:2px 0" }, it.label) : h("input", { type: "text", value: it.label, placeholder: "Name", oninput: (e) => { it.label = e.target.value; } }),
+        h("div", { class: "row", style: "margin-top:8px;flex-wrap:nowrap" }, h("input", { type: "text", class: "mono", value: it.path, placeholder: "/mnt/user/…",
+          oninput: (e) => { it.path = e.target.value; },
+          onblur: (e) => { if (!e.target.value.trim().startsWith("/") || e.target.value.trim() === "/") { e.target.value = it.path = it.last_ok || it.path; } else { it.last_ok = e.target.value.trim(); } } }),
           h("button", { class: "btn sm", onclick: () => pickFolder(it.path, (v) => { it.path = v; drawItems(); }) }, "…")),
         h("label", { class: "f", style: "margin-top:8px" }, "Ausschlüsse (ein Muster pro Zeile, relativ z. B. ./Cache)"),
         h("textarea", { oninput: (e) => { it.exclude = e.target.value.split("\n").map((x) => x.trim()).filter(Boolean); } }, (it.exclude || []).join("\n"))),
-      h("td", { style: "width:90px" }, h("label", { class: "row", title: "Sparse-Dateien effizient behandeln (VM-Disks)" }, h("input", { type: "checkbox", checked: it.sparse, onchange: (e) => { it.sparse = e.target.checked; } }), "sparse"),
+      h("td", { style: "width:90px" }, h("label", { class: "row", title: "Sparse-Dateien effizient behandeln (VM-Disks)" }, h("input", { type: "checkbox", checked: it.sparse, disabled: !!it.builtin, onchange: (e) => { it.sparse = e.target.checked; } }), "sparse"),
         it.builtin ? null : h("button", { class: "btn sm danger", style: "margin-top:8px", onclick: () => { c.items.splice(ix, 1); drawItems(); } }, "Entfernen")))))),
       h("button", { class: "btn", style: "margin-top:10px", onclick: () => {
         c.items.push({ id: "custom" + (c.items.length + 1), label: "Eigener Ordner", path: "/mnt/user/", enabled: true, sparse: false, builtin: false, exclude: [] }); drawItems();
