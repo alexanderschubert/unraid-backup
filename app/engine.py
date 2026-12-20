@@ -70,6 +70,8 @@ def default_config():
         "stop_vms": False,
         # Datenbank-Dumps (Postgres/MariaDB-Container, optional SQLite-Dateien in Appdata)
         "db_dumps": {"enabled": True, "sqlite": False, "skip": []},
+        # Ping-Überwachung: Healthchecks.io / Uptime Kuma melden, wenn ein geplantes Backup ausbleibt
+        "monitor": {"enabled": False, "type": "healthchecks", "url": ""},
         "notify": {"on_success": True, "on_error": True, "targets": []},
         # Verschlüsselung mit age: nur der öffentliche Schlüssel liegt auf dem Server
         "encryption": {"enabled": False, "recipient": ""},
@@ -246,7 +248,15 @@ class JobManager:
     def __init__(self):
         self.current = None
         self.on_finish = None          # Callback(job), wird nach Abschluss in eigenem Thread aufgerufen
+        self.on_start = None           # Callback(job), wird beim Start in eigenem Thread aufgerufen
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _safe(cb, job):
+        try:
+            cb(job)
+        except Exception:  # noqa
+            pass
 
     def busy(self):
         return self.current is not None and self.current.state == "running"
@@ -259,6 +269,8 @@ class JobManager:
             self.current = job
 
         def runner():
+            if self.on_start:
+                threading.Thread(target=self._safe, args=(self.on_start, job), daemon=True).start()
             try:
                 fn(job)
                 if job.state == "running":
@@ -282,10 +294,7 @@ class JobManager:
                     except OSError:
                         pass
                 if self.on_finish:
-                    try:
-                        self.on_finish(job)
-                    except Exception:  # noqa
-                        pass
+                    self._safe(self.on_finish, job)
 
         threading.Thread(target=runner, daemon=True).start()
         return job

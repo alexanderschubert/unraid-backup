@@ -38,6 +38,21 @@ Rescue-Modus. Alle Backups der Freigabe erscheinen unter *Wiederherstellen*.
   Ports/Pfaden, VMs, Plugins, Lizenzdatei und – wenn `/var/local/emhttp` eingebunden ist – die Platten-Zuordnung
   mit Seriennummern. Aufrufbar über den Knopf *Steckbrief* beim Backup.
 
+## Ping-Überwachung
+
+Benachrichtigungen melden nur, was passiert ist – wenn der Server aus ist oder der Zeitplan nicht läuft, kommt *nichts*.
+Die Ping-Überwachung dreht das um: Nach jedem Backup ruft das Programm eine URL bei einem Überwachungsdienst auf, der
+Alarm schlägt, wenn der Ping zur erwarteten Zeit **ausbleibt**. Einstellungen → *Ping-Überwachung*:
+
+- **Healthchecks.io** (oder selbst gehostet): Ping-URL der Prüfung. Gesendet werden `/start` (Backup beginnt), Erfolg und
+  `/fail` mit der Fehlermeldung. Als Zeitplan der Prüfung dein Backup-Intervall plus Karenzzeit einstellen.
+- **Uptime Kuma**: Push-URL eines Monitors vom Typ „Push“; gesendet wird `status=up` bzw. `down` mit Meldung.
+- **Einfache URL**: wird nach jedem erfolgreichen Backup aufgerufen.
+
+Gepingt werden nur Backups (nicht Restore/Prüfung). Die URL enthält meist ein Geheimnis und wird daher nie an die
+Oberfläche zurückgegeben (nur der Hostname). Jeder Ping wird bis zu dreimal versucht; schlägt er fehl, erscheint eine
+Warnung im Backup-Log, das Backup selbst bleibt gültig.
+
 ## Datenbank-Dumps
 
 Eine Dateikopie einer laufenden Datenbank ist oft unbrauchbar. Deshalb werden **PostgreSQL-** und **MariaDB/MySQL-Container**
@@ -140,4 +155,4 @@ Nur Python-Standardbibliothek, Frontend ohne externe Abhängigkeiten (läuft off
 - Vollbackups als Archive (keine Inkremente/Deduplizierung). Für sehr große Appdata ist das teuer –
   ein Rsync-/Restic-Backend wäre der nächste Ausbau.
 - `docker.img` und VM-Disks sind nur konsistent, wenn Docker/VMs ruhen (Option „VMs herunterfahren“).
-- Zeitplan läuft nur, solange der Container läuft; Benachrichtigungen (Mail/Webhook) fehlen noch.
+- Zeitplan läuft nur, solange der Container läuft.
