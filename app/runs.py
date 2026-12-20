@@ -50,6 +50,16 @@ def passfile():
     return path
 
 
+def passfile_for(t):
+    """Passwortdatei für ein Ziel: eigenes Passwort (Repository stammt von woanders), sonst das Backup-Passwort."""
+    rp = t.get("repo_password")
+    if not rp:
+        return passfile()
+    path = _p(os.path.join("pw", t["id"]))
+    _write_secret(path, rp + "\n")
+    return path
+
+
 def has_passfile():
     return os.path.isfile(_p("restic.pass"))
 
@@ -94,7 +104,7 @@ def create_emergency(cfg, rotate=False):
 def open_repo(t, create=True):
     """Bindet das Ziel ein und öffnet sein Repository (legt es bei Bedarf an)."""
     url, env = T.repo_spec(t, CONFIG_DIR, create=create)
-    repo = R.Repo(url, passfile(), env=env, cache_dir=os.path.join(CONFIG_DIR, "cache", t["id"]))
+    repo = R.Repo(url, passfile_for(t), env=env, cache_dir=os.path.join(CONFIG_DIR, "cache", t["id"]))
     if create:
         fresh = repo.ensure()
         if fresh and emergency_exists():

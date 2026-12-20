@@ -232,7 +232,8 @@ const PAGES = {
     const d = st.destination, used = d.total ? (1 - d.free / d.total) * 100 : 0;
     const lb = st.last_backup;
     const warns = [];
-    if (d.error) warns.push(["bad", `Die Netzwerk-Freigabe ${d.share} ist nicht erreichbar: ${d.error}`]);
+    if (!(st.targets || []).length) { /* kein Ziel: der Begrüßungstext oben genügt */ }
+    else if (d.error) warns.push(["bad", `Die Netzwerk-Freigabe ${d.share} ist nicht erreichbar: ${d.error}`]);
     else if (!d.share && !d.exists) warns.push(["bad", `Das Backup-Ziel ${d.path} existiert nicht. Bitte unter „Einstellungen“ eine Freigabe oder einen Ordner wählen.`]);
     else if (!d.writable) warns.push(["warn", `Das Backup-Ziel ${d.path} ist nicht beschreibbar (nur Wiederherstellung möglich).`]);
     if (!st.tools.restic) warns.push(["bad", "restic ist nicht installiert – neue Backups und deren Wiederherstellung sind nicht möglich. (Im Rescue-ISO erst ab dem nächsten Release enthalten.)"]);
@@ -241,8 +242,10 @@ const PAGES = {
     if (rt && !rt.ok) warns.push(["bad", `Der letzte Restore-Test (${fmtAgo(rt.at)}) ist fehlgeschlagen: ${rt.error || "unbekannter Fehler"}`]);
     else if (rt) warns.push(["info", `Restore-Test ${fmtAgo(rt.at)} bestanden${rt.checksum_only ? " (verschlüsselte Archive nur per Prüfsumme)" : ` – ${rt.archives || 0} Archive gelesen, ${rt.files_sampled || 0} Stichproben entpackt`}.`]);
     const ageH = lb ? (Date.now() - new Date(lb.created)) / 36e5 : null;
-    const level = !d.exists || d.error ? "bad" : !lb ? "warn" : ageH > 72 ? "warn" : "ok";
+    const noTarget = !(st.targets || []).length;
+    const level = noTarget ? "info" : !d.exists || d.error ? "bad" : !lb ? "warn" : ageH > 72 ? "warn" : "ok";
     const heroTxt = {
+      info: ["Willkommen – richte zuerst ein Backup-Ziel ein", st.mode === "rescue" ? "Trage dort die Freigabe oder den Server ein, auf dem deine Backups liegen. Danach kannst du wiederherstellen." : "Wähle, wohin gesichert werden soll (NAS-Freigabe, SFTP, S3 oder Laufwerk)."],
       bad: ["Backup-Ziel nicht erreichbar", "Prüfe die Einstellungen, bevor du sicherst."],
       warn: [lb ? "Das letzte Backup ist älter als 3 Tage" : "Noch kein Backup vorhanden", lb ? `Zuletzt gesichert ${fmtAgo(lb.created)}.` : "Sichere jetzt dein erstes komplettes Backup."],
       ok: ["Alles gesichert", `Letztes Backup ${fmtAgo(lb && lb.created)} · ${st.backups} Backup${st.backups === 1 ? "" : "s"} auf ${d.share || d.path}`],
@@ -250,7 +253,9 @@ const PAGES = {
     const hero = h("div", { class: "card hero" },
       h("div", { class: "badge " + (level === "ok" ? "" : level) }, icon(level === "ok" ? "shield" : "alert")),
       h("div", { class: "txt" }, h("h1", {}, heroTxt[0]), h("p", { class: "muted" }, heroTxt[1] + `  ·  Server „${st.hostname}“`)),
-      h("div", { class: "act" }, h("button", { class: "btn primary", disabled: !d.writable || !!d.error, onclick: guard(() => startBackup()) }, icon("save"), "Jetzt sichern")));
+      h("div", { class: "act" }, noTarget
+        ? h("a", { class: "btn primary", href: "#settings" }, "Ziel einrichten")
+        : h("button", { class: "btn primary", disabled: !d.writable || !!d.error, onclick: guard(() => startBackup()) }, icon("save"), "Jetzt sichern")));
     return h("div", {},
       hero,
       warns.map(([c, m]) => h("div", { class: "notice " + c }, m)),
@@ -691,8 +696,12 @@ const PAGES = {
           const repoTxt = { new: "Hier wird beim ersten Backup ein neues verschlüsseltes Repository angelegt.",
             created: "Ein neues, leeres verschlüsseltes Repository wurde angelegt.",
             exists: `Es liegt bereits ein Repository mit ${r.runs} Backup(s) dort – es wird weiterverwendet.`,
-            "wrong-password": "Dort liegt ein Repository, das mit einem anderen Passwort verschlüsselt ist. Zum Öffnen wird das alte Backup-Passwort (oder der Notfallschlüssel) benötigt." }[r.repo];
-          result.replaceChildren(h("div", { class: "notice " + (r.repo === "wrong-password" ? "warn" : "info") }, "✔ Verbunden und beschreibbar. " + (r.free ? fmtBytes(r.free) + " frei. " : ""), repoTxt));
+            "wrong-password": "Dort liegt ein Repository, das mit einem anderen Passwort verschlüsselt ist (z. B. von einer früheren Installation). Zum Öffnen wird das damalige Backup-Passwort oder der Notfallschlüssel benötigt." }[r.repo];
+          result.replaceChildren(h("div", { class: "notice " + (r.repo === "wrong-password" ? "warn" : "info") }, "✔ Verbunden und beschreibbar. " + (r.free ? fmtBytes(r.free) + " frei. " : ""), repoTxt),
+            r.repo === "wrong-password" ? h("div", { class: "field", style: "margin-top:10px" },
+              h("label", { class: "f" }, "Passwort oder Notfallschlüssel des vorhandenen Repositories"),
+              h("input", { type: "password", autocomplete: "off", placeholder: t.has_repo_password ? "•••••••• (gespeichert)" : "", oninput: (e) => { t.repo_password = e.target.value; } }),
+              h("div", { class: "muted", style: "margin-top:4px;font-size:12.5px" }, "Dann erneut „Verbindung testen“. Das Passwort wird nur für dieses Ziel gespeichert.")) : null);
         } catch (e) { result.replaceChildren(h("div", { class: "notice bad" }, e.message)); }
       });
       box.append(h("h2", {}, orig.id ? "Ziel bearbeiten" : "Ziel hinzufügen"), body, result,
@@ -932,10 +941,10 @@ const PAGES = {
     return h("div", {},
       h("div", { class: "head" }, h("div", {}, h("h1", {}, "Anleitung: Neuinstallation"), h("p", {}, "So bekommst du deinen Server nach einem Totalausfall zurück."))),
       h("div", { class: "card" }, h("ol", { class: "steps" },
-        h("li", {}, h("b", {}, "Backup-Medium bereithalten"), "USB-Platte, NAS-Freigabe oder ein Share auf einem anderen Server mit deinem Backup-Ordner ", code("unraid-backup/"), "."),
+        h("li", {}, h("b", {}, "Backup-Ziel und Schlüssel bereithalten"), "Wo liegen die Backups (NAS-Freigabe, SFTP/S3-Zugangsdaten, USB-Platte)? Dazu das ", h("b", {}, "Backup-Passwort"), " oder den ausgedruckten ", h("b", {}, "Notfallschlüssel"), " – ohne beides sind die Backups nicht lesbar."),
         h("li", {}, h("b", {}, "Neuen Unraid-Stick erstellen"), "Mit dem offiziellen USB Creator von Unraid einen frischen Stick erzeugen (Lizenz-Hinweis unten)."),
         h("li", {}, h("b", {}, "Rescue-System starten"), "Vom Ventoy-Stick mit dieser ISO booten, im Browser ", code("http://<IP>:8787"), " öffnen (IP steht auf dem Bildschirm)."),
-        h("li", {}, h("b", {}, "Freigabe wählen"), "Unter „Einstellungen“ → Backup-Ziel → „Netzwerk-Freigabe“: Server, Freigabe und Zugangsdaten eintragen, „Verbindung testen“. Danach erscheinen alle Backups unter „Wiederherstellen“. Den neuen Unraid-Stick (Label UNRAID) bindest du unter „Laufwerke“ ein."),
+        h("li", {}, h("b", {}, "Backup-Ziel anlegen"), "Unter „Einstellungen“ → Backup-Ziele → „Ziel hinzufügen“ (Freigabe, SFTP, S3 oder eingebundene Platte), „Verbindung testen“. Liegt dort ein Repository mit anderem Passwort, trägst du Backup-Passwort oder Notfallschlüssel ein. Danach erscheinen alle Backups unter „Wiederherstellen“."),
         h("li", {}, h("b", {}, "Stick-Konfiguration zurückspielen"), "„Wiederherstellen“ → Backup wählen → nur „Unraid-Stick“ → Ziel auf den eingebundenen neuen Stick setzen (z. B. ", code("/mnt/ub/UNRAID"), ")."),
         h("li", {}, h("b", {}, "Unraid starten"), "Mit dem neuen Stick booten. Array-Zuordnung, Netzwerk, Shares, Benutzer und Plugins sind wieder da. Array starten."),
         h("li", {}, h("b", {}, "Appdata & VMs zurückholen"), "Dieses Programm als Docker-Container wieder starten (Template ist im Stick-Backup) und Appdata, VM-Definitionen und ggf. VM-Disks wiederherstellen – oder bereits im Rescue-System auf einen Cache-Pool."),

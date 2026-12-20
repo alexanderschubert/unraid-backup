@@ -13,7 +13,7 @@ ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 KINDS = {"folder": "Ordner / Laufwerk", "smb": "Netzwerk-Freigabe (SMB)", "nfs": "Netzwerk-Freigabe (NFS)",
          "sftp": "SFTP-Server", "s3": "S3-Speicher"}
 LOCAL = ("folder", "smb", "nfs")           # Ziele, die als Verzeichnis erreichbar sind
-SECRETS = ("password", "secret_key", "key")
+SECRETS = ("password", "secret_key", "key", "repo_password")
 HOSTNAME_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 BUCKET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$")
 HOSTKEY_RE = re.compile(r"^\S+ (ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)) [A-Za-z0-9+/=]+$")
@@ -29,7 +29,9 @@ def _clean_path(p, what, allow_abs=True):
 
 
 def from_legacy(cfg):
-    """Altes Einzelziel (destination/share) -> erstes Ziel "Standard"."""
+    """Altes Einzelziel (destination/share) -> erstes Ziel "Standard". Im Rescue-System gibt es kein Vorgabeziel."""
+    if engine.env("UB_MODE", "docker") == "rescue":
+        return []
     sh = cfg.get("share") or {}
     if sh.get("enabled") and sh.get("host") and sh.get("share"):
         return [{"id": "standard", "name": "Standard", "kind": sh.get("type", "smb"), "enabled": True,
@@ -52,6 +54,11 @@ def sanitize(t, old=None):
         raise ValueError("Ungültige Ziel-ID")
     name = str(t.get("name", "")).strip()[:40] or KINDS[kind]
     out = {"id": tid, "name": name, "kind": kind, "enabled": bool(t.get("enabled", True))}
+    rp = str(t.get("repo_password") or old.get("repo_password") or "")
+    if rp:
+        if len(rp) > 200 or "\n" in rp:
+            raise ValueError("Ungültiges Repository-Passwort")
+        out["repo_password"] = rp          # nur nötig, wenn dort schon ein Repository mit anderem Passwort liegt
     if kind == "folder":
         p = os.path.normpath(str(t.get("path", "")).strip() or "/")
         if not p.startswith("/") or p == "/" or ".." in p.split("/"):

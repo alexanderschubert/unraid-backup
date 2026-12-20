@@ -51,10 +51,17 @@ font-dejavu
 setxkbmap
 xset
 dbus
+openssh-client
 APKS
 
 cp -r "$UB_SRC" "$tmp"/opt/unraid-backup
 chmod 755 "$tmp"/opt/unraid-backup/run-rescue.sh
+# restic und rclone (festgelegte Versionen, vom Build-Skript geprüft heruntergeladen)
+if [ -n "$UB_BIN" ] && [ -d "$UB_BIN" ]; then
+  mkdir -p "$tmp"/opt/ub-bin
+  cp "$UB_BIN"/* "$tmp"/opt/ub-bin/
+  chmod 755 "$tmp"/opt/ub-bin/*
+fi
 
 makefile root:root 0755 "$tmp"/etc/local.d/10-unraid-backup.start <<'START'
 #!/bin/sh
