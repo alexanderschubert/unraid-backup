@@ -37,9 +37,40 @@ SYSTEM = env("UB_SYSTEM", "/mnt/user/system")
 DOMAINS = env("UB_DOMAINS", "/mnt/user/domains")
 
 
+def boot_info(mounts_text=None):
+    """Was ist das Boot-Gerät von Unraid? USB-Stick (vfat) oder interne Boot-Platte (ab Unraid 7.3, ZFS).
+    Für das Backup ist nur wichtig, dass BOOT/config vorhanden ist; die Art bestimmt die Anleitung für die Wiederherstellung."""
+    best = (None, None, None)
+    try:
+        text = mounts_text if mounts_text is not None else open("/proc/mounts").read()
+        for line in text.splitlines():
+            p = line.split()
+            if len(p) < 3:
+                continue
+            mp = p[1].replace("\\040", " ")
+            if (BOOT == mp or BOOT.startswith(mp.rstrip("/") + "/")) and (best[0] is None or len(mp) >= len(best[0])):
+                best = (mp, p[0], p[2])
+    except OSError:
+        pass
+    _, dev, fstype = best
+    if fstype in ("vfat", "msdos", "exfat", "fuseblk"):
+        kind = "usb"
+    elif fstype == "zfs" or (dev or "").startswith("/dev/nvme"):
+        kind = "internal"
+    else:
+        kind = "unknown"
+    cfgdir = os.path.join(BOOT, "config")
+    keys = []
+    try:
+        keys = [f for f in os.listdir(cfgdir) if f.lower().endswith(".key")]
+    except OSError:
+        pass
+    return {"kind": kind, "fstype": fstype, "device": dev, "config": os.path.isdir(cfgdir), "license_key": bool(keys)}
+
+
 def default_items():
     return [
-        {"id": "flash", "label": "Unraid-Stick (Konfiguration, Lizenz, Plugins, Docker-Templates)",
+        {"id": "flash", "label": "Unraid-Boot (Konfiguration, Lizenz, Plugins, Docker-Templates)",
          "path": BOOT, "enabled": True, "sparse": False, "builtin": True,
          "exclude": ["./bz*", "./previous", "./logs", "./System Volume Information"],
          "hint": "Das Wichtigste. Klein und schnell. Enthält /config mit allem, was Unraid ausmacht."},
@@ -62,6 +93,8 @@ def default_config():
     return {
         # Backup-Ziele (restic-Repositories); das alte Einzelziel unten wird beim ersten Start zum Ziel "Standard"
         "targets": [], "targets_set": False,
+        # Abgewählte Unterordner je Quelle (z. B. {"appdata": ["jellyfin-cache"]}); neue Ordner/Container sind automatisch dabei
+        "exclude_dirs": {},
         "destination": env("UB_DEST", "/backups"),
         # Netzwerk-Freigabe als Ziel (ersetzt "destination", wenn enabled)
         "share": {"enabled": False, "type": "smb", "host": "", "share": "", "subpath": "unraid-backups",
@@ -399,13 +432,80 @@ def inventory():
                 if len(p) == 3:
                     inv["containers"].append({"name": p[0], "image": p[1], "state": p[2]})
     if which("virsh"):
-        rc, out = _run(["virsh", "-q", "list", "--all"])
+        rc, out = _run(["virsh", "-q", "list", "--all", "--name"])
         if rc == 0:
-            for line in out.splitlines():
-                p = line.split(None, 2)
-                if len(p) == 3:
-                    inv["vms"].append({"name": p[1], "state": p[2].strip()})
+            for name in [n.strip() for n in out.splitlines() if n.strip()]:
+                inv["vms"].append({"name": name, "state": _run(["virsh", "-q", "domstate", name])[1].strip()})
     return inv
+
+
+# --------------------------------------------------------------------------
+# Katalog: welche Container/VMs gehören zu welchen Ordnern?
+# --------------------------------------------------------------------------
+def _share_dir(src, base):
+    """Quellpfad -> erster Unterordner unterhalb von <share> (appdata/domains), egal ob /mnt/user, /mnt/cache oder /mnt/diskN."""
+    m = re.match(r"^/mnt/[^/]+/%s/([^/]+)" % re.escape(os.path.basename(base.rstrip("/"))), src or "")
+    return m.group(1) if m else None
+
+
+def containers_catalog(appdata=None):
+    """Alle Docker-Container mit den Ordnern in appdata, die sie benutzen. -> [{name,image,state,dirs,other}]"""
+    appdata = appdata or APPDATA
+    if not which("docker"):
+        return []
+    rc, out = _run(["docker", "ps", "-a", "--format", "{{.Names}}"], timeout=30)
+    names = [n for n in out.split() if n]
+    if rc != 0 or not names:
+        return []
+    rc, out = _run(["docker", "inspect"] + names, timeout=90)
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return []
+    mine = _self_container_ids()
+    res = []
+    for c in data:
+        cid = c.get("Id", "")
+        if any(cid.startswith(m) or m.startswith(cid[:12]) for m in mine):
+            continue
+        dirs, other = set(), []
+        for m in c.get("Mounts") or []:
+            if m.get("Type") != "bind":
+                continue
+            src = m.get("Source", "")
+            d = _share_dir(src, appdata)
+            if d:
+                dirs.add(d)
+            elif src.startswith("/mnt/"):
+                other.append(src)
+        res.append({"name": (c.get("Name") or "").lstrip("/"), "image": (c.get("Config") or {}).get("Image", ""),
+                    "state": (c.get("State") or {}).get("Status", ""), "dirs": sorted(dirs), "other": sorted(set(other))})
+    return sorted(res, key=lambda x: x["name"].lower())
+
+
+def vms_catalog(domains=None):
+    """Alle VMs mit den Ordnern in domains, in denen ihre Festplatten liegen. -> [{name,state,dirs,other}]"""
+    domains = domains or DOMAINS
+    if not which("virsh"):
+        return []
+    rc, out = _run(["virsh", "-q", "list", "--all", "--name"], timeout=30)
+    res = []
+    if rc != 0:
+        return res
+    for name in [n.strip() for n in out.splitlines() if n.strip()]:        # VM-Namen dürfen Leerzeichen enthalten
+        state = _run(["virsh", "-q", "domstate", name], timeout=15)[1].strip()
+        rc2, o2 = _run(["virsh", "-q", "domblklist", name, "--details"], timeout=30)
+        dirs, other = set(), []
+        for l in o2.splitlines():
+            f = l.split(None, 3)
+            if len(f) == 4 and f[0] == "file" and f[1] == "disk":
+                d = _share_dir(f[3].strip(), domains)
+                if d:
+                    dirs.add(d)
+                else:
+                    other.append(f[3].strip())
+        res.append({"name": name, "state": state, "dirs": sorted(dirs), "other": sorted(set(other))})
+    return sorted(res, key=lambda x: x["name"].lower())
 
 
 # --------------------------------------------------------------------------

@@ -9,6 +9,7 @@ from email.message import EmailMessage
 
 TYPES = {
     "ntfy": "ntfy",
+    "gotify": "Gotify",
     "telegram": "Telegram",
     "discord": "Discord",
     "webhook": "Webhook (JSON)",
@@ -17,6 +18,7 @@ TYPES = {
 # Felder je Typ; Geheimnisse werden nie an die GUI zurückgegeben
 FIELDS = {
     "ntfy": ["url", "topic", "token"],
+    "gotify": ["url", "token"],
     "telegram": ["token", "chat_id"],
     "discord": ["url"],
     "webhook": ["url"],
@@ -48,6 +50,13 @@ def send(target, title, message, level="info"):
         prio = {"error": 4, "warn": 3}.get(level, 3)
         tags = {"error": ["x"], "warn": ["warning"], "ok": ["white_check_mark"]}.get(level, [])
         _post_json(base, {"topic": topic, "title": title, "message": message, "priority": prio, "tags": tags}, hdr)
+    elif t == "gotify":
+        base = target.get("url", "").strip().rstrip("/")
+        if not base or not target.get("token"):
+            raise ValueError("Gotify: Server-URL und App-Token nötig")
+        prio = {"error": 8, "warn": 5}.get(level, 3)
+        _post_json(base + "/message", {"title": title, "message": message, "priority": prio},
+                   {"X-Gotify-Key": target["token"]})
     elif t == "telegram":
         if not target.get("token") or not target.get("chat_id"):
             raise ValueError("Telegram: Bot-Token und Chat-ID nötig")
