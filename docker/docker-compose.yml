@@ -1,6 +1,9 @@
-# Aus dem Projekt-Hauptordner:  docker compose -f docker/docker-compose.yml up -d --build
+# Fertiges Image:  docker compose -f docker/docker-compose.yml up -d
+# Selbst bauen:    docker compose -f docker/docker-compose.yml up -d --build
+# Testversion:     UB_IMAGE=ghcr.io/alexanderschubert/unraid-backup:dev docker compose ... up -d
 services:
   unraid-backup:
+    image: ${UB_IMAGE:-ghcr.io/alexanderschubert/unraid-backup:latest}
     build:
       context: ..
       dockerfile: docker/Dockerfile

@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <Container version="2">
   <Name>unraid-backup</Name>
-  <Repository>unraid-backup:latest</Repository>
+  <Repository>ghcr.io/alexanderschubert/unraid-backup:latest</Repository>
   <Registry/>
   <Network>bridge</Network>
   <Privileged>false</Privileged>
