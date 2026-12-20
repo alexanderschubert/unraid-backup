@@ -73,7 +73,7 @@ def default_config():
         # Datenbank-Dumps (Postgres/MariaDB-Container, optional SQLite-Dateien in Appdata)
         "db_dumps": {"enabled": True, "sqlite": False, "skip": []},
         # Automatischer Restore-Test (Zeitplan): liest das neueste Backup und entpackt Stichproben
-        "restore_test": {"enabled": False, "time": "05:00", "days": [6], "sample": 10, "which": "latest", "max_deep_gb": 50},
+        "restore_test": {"enabled": False, "time": "05:00", "days": [6], "sample": 10, "which": "latest", "max_deep_gb": 50, "read_percent": 5},
         # Ping-Überwachung: Healthchecks.io / Uptime Kuma melden, wenn ein geplantes Backup ausbleibt
         "monitor": {"enabled": False, "type": "healthchecks", "url": ""},
         "notify": {"on_success": True, "on_error": True, "targets": []},

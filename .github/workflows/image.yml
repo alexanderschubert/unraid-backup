@@ -68,7 +68,7 @@ jobs:
           for _ in $(seq 1 20); do curl -fsS http://localhost:8787/api/status >/dev/null 2>&1 && break; sleep 1; done
           st="$(curl -fsS http://localhost:8787/api/status)" || fehler "Server antwortet nicht"
           echo "$st" | head -c 600; echo
-          for t in zstd tar age sqlite3 restic mount.cifs mount.nfs smbclient; do
+          for t in zstd tar age sqlite3 restic rclone ssh-keyscan mount.cifs mount.nfs smbclient; do
             docker exec probe sh -c "command -v $t" >/dev/null || fehler "Werkzeug fehlt: $t"
           done
           curl -fsS http://localhost:8787/ | grep -q 'Unraid Backup' || fehler "Oberfläche fehlt"
@@ -77,7 +77,7 @@ jobs:
       - name: restic-Tests im Image (festgelegte restic-Version)
         run: |
           docker run --rm -v "$PWD:/p:ro" --entrypoint sh unraid-backup:probe -c \
-            'cp -r /p /w && cd /w && python3 tests/test_restic.py && python3 tests/test_runs.py'
+            'cp -r /p /w && cd /w && python3 tests/test_restic.py && python3 tests/test_runs.py && python3 tests/test_remote.py'
 
       - name: Probecontainer entfernen
         if: always()

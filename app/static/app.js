@@ -616,7 +616,8 @@ const PAGES = {
     drawMon();
     // ---- Backup-Ziele ----
     const tBox = h("div", {});
-    const tpl = () => ({ id: "", name: "", kind: "folder", enabled: true, path: "/mnt/user/backups", host: "", share: "", subpath: "", user: "", password: "", smb_version: "" });
+    const tpl = () => ({ id: "", name: "", kind: "folder", enabled: true, path: "/mnt/user/backups", host: "", share: "", subpath: "", user: "", password: "", smb_version: "",
+      endpoint: "", bucket: "", prefix: "unraid-backup", region: "", https: true, access_key: "", secret_key: "", port: 22, auth: "password", key: "", host_key: "" });
     const saveTargets = guard(async () => {
       S.config = await api("PUT", "config", { targets: c.targets });
       c.targets = JSON.parse(JSON.stringify(S.config.targets));
@@ -624,17 +625,55 @@ const PAGES = {
     });
     const editTarget = (orig) => modal((box, close) => {
       const t = JSON.parse(JSON.stringify(orig));
-      const body = h("div", {}), result = h("div", { style: "margin-top:10px" });
+      const body = h("div", {}), result = h("div", { style: "margin-top:10px" }), hkBox = h("div", {});
       const field = (label, input) => h("div", { class: "field" }, h("label", { class: "f" }, label), input);
       const draw = () => {
-        const net = t.kind !== "folder";
+        const net = t.kind === "smb" || t.kind === "nfs";
         body.replaceChildren(
           h("div", { class: "grid", style: "grid-template-columns:1fr 1fr" },
             field("Name", h("input", { type: "text", value: t.name, placeholder: "z. B. NAS im Büro", oninput: (e) => { t.name = e.target.value; } })),
-            field("Art", h("select", { onchange: (e) => { t.kind = e.target.value; draw(); } },
-              [["folder", "Ordner / Laufwerk (z. B. USB)"], ["smb", "Netzwerk-Freigabe (SMB)"], ["nfs", "Netzwerk-Freigabe (NFS)"]].map(([v, l]) => h("option", { value: v, selected: t.kind === v }, l))))),
-          !net ? field("Ordner", h("div", { class: "row", style: "flex-wrap:nowrap" }, h("input", { type: "text", id: "tpath", value: t.path, oninput: (e) => { t.path = e.target.value; } }),
+            field("Art", h("select", { onchange: (e) => {
+              t.kind = e.target.value;
+              if (t.kind === "sftp" && t.path === "/mnt/user/backups") t.path = "unraid-backup";
+              if (t.kind === "folder" && !String(t.path).startsWith("/")) t.path = "/mnt/user/backups";
+              draw(); } },
+              [["folder", "Ordner / Laufwerk (z. B. USB)"], ["smb", "Netzwerk-Freigabe (SMB)"], ["nfs", "Netzwerk-Freigabe (NFS)"], ["sftp", "SFTP-Server (z. B. Hetzner Storage Box)"], ["s3", "S3-Speicher (Wasabi, Backblaze, AWS …)"]].map(([v, l]) => h("option", { value: v, selected: t.kind === v }, l))))),
+          t.kind === "folder" ? field("Ordner", h("div", { class: "row", style: "flex-wrap:nowrap" }, h("input", { type: "text", id: "tpath", value: t.path, oninput: (e) => { t.path = e.target.value; } }),
             h("button", { class: "btn", onclick: () => pickFolder(t.path, (v) => { t.path = v; $("#tpath").value = v; }) }, "Wählen")))
+          : t.kind === "s3" ? h("div", {},
+            h("div", { class: "grid", style: "grid-template-columns:2fr 1fr" },
+              field("S3-Server", h("input", { type: "text", value: t.endpoint, placeholder: "s3.eu-central-003.backblazeb2.com", oninput: (e) => { t.endpoint = e.target.value; } })),
+              field("Region (optional)", h("input", { type: "text", value: t.region, placeholder: "eu-central-1", oninput: (e) => { t.region = e.target.value; } }))),
+            h("div", { class: "grid", style: "grid-template-columns:1fr 1fr" },
+              field("Bucket", h("input", { type: "text", value: t.bucket, oninput: (e) => { t.bucket = e.target.value; } })),
+              field("Ordner im Bucket", h("input", { type: "text", value: t.prefix, placeholder: "unraid-backup", oninput: (e) => { t.prefix = e.target.value; } }))),
+            h("div", { class: "grid", style: "grid-template-columns:1fr 1fr" },
+              field("Zugriffsschlüssel (Access Key)", h("input", { type: "text", autocomplete: "off", value: t.access_key, oninput: (e) => { t.access_key = e.target.value; } })),
+              field("Geheimer Schlüssel (Secret Key)", h("input", { type: "password", autocomplete: "new-password", placeholder: t.has_secret_key ? "•••••••• (gespeichert)" : "", oninput: (e) => { t.secret_key = e.target.value; } }))),
+            h("label", { class: "switch field" }, h("input", { type: "checkbox", checked: t.https !== false, onchange: (e) => { t.https = e.target.checked; } }),
+              h("div", {}, "Verschlüsselte Verbindung (HTTPS)", h("small", {}, "Nur für einen eigenen Server im lokalen Netz abschalten.")))) 
+          : t.kind === "sftp" ? h("div", {},
+            h("div", { class: "grid", style: "grid-template-columns:2fr 1fr" },
+              field("Server", h("input", { type: "text", value: t.host, placeholder: "u123456.your-storagebox.de", oninput: (e) => { t.host = e.target.value; t.host_key = ""; hkBox.replaceChildren(); } })),
+              field("Port", h("input", { type: "number", value: t.port, oninput: (e) => { t.port = parseInt(e.target.value || "22", 10); t.host_key = ""; hkBox.replaceChildren(); } }))),
+            h("div", { class: "grid", style: "grid-template-columns:1fr 1fr" },
+              field("Benutzer", h("input", { type: "text", autocomplete: "off", value: t.user, oninput: (e) => { t.user = e.target.value; } })),
+              field("Ordner auf dem Server", h("input", { type: "text", value: t.path, placeholder: "unraid-backup", oninput: (e) => { t.path = e.target.value; } }))),
+            field("Anmeldung", h("select", { onchange: (e) => { t.auth = e.target.value; draw(); } },
+              h("option", { value: "password", selected: t.auth !== "key" }, "Passwort"), h("option", { value: "key", selected: t.auth === "key" }, "SSH-Schlüssel (ohne Passphrase)"))),
+            t.auth === "key"
+              ? field("Privater Schlüssel", h("textarea", { rows: 4, class: "mono", placeholder: t.has_key ? "(gespeichert – leer lassen zum Beibehalten)" : "-----BEGIN OPENSSH PRIVATE KEY-----", oninput: (e) => { t.key = e.target.value; } }))
+              : field("Passwort", h("input", { type: "password", autocomplete: "new-password", placeholder: t.has_password ? "•••••••• (gespeichert)" : "", oninput: (e) => { t.password = e.target.value; } })),
+            h("div", { class: "field" }, h("label", { class: "f" }, "Server-Identität"),
+              h("button", { class: "btn", onclick: guard(async () => {
+                const r = await api("POST", "target/hostkey", { host: t.host, port: t.port });
+                hkBox.replaceChildren(
+                  h("div", { class: "notice warn" }, "Prüfe, ob diese Fingerabdrücke zu deinem Server passen (beim Anbieter oder auf dem Server mit ", h("code", {}, "ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub"), "). Nur dann bestätigen – so wird verhindert, dass sich ein Fremder dazwischenschaltet."),
+                  ...r.keys.map((k) => h("div", { class: "mono", style: "font-size:12.5px;margin:4px 0" }, k.type + "  " + k.fingerprint)),
+                  h("button", { class: "btn primary", style: "margin-top:8px", onclick: () => { t.host_key = r.keys.map((k) => k.line).join("\n"); hkBox.replaceChildren(h("div", { class: "notice info" }, "✔ Server-Identität bestätigt und gespeichert.")); } }, "Fingerabdrücke stimmen – vertrauen"));
+              }) }, t.host_key ? "Erneut prüfen" : "Server prüfen"),
+              t.host_key ? h("span", { class: "pill ok", style: "margin-left:8px" }, "✔ bestätigt") : null,
+              hkBox))
           : h("div", {},
             h("div", { class: "grid", style: "grid-template-columns:1fr 1fr" },
               field("Server (IP oder Name)", h("input", { type: "text", value: t.host, placeholder: "192.168.1.20", oninput: (e) => { t.host = e.target.value; } })),
@@ -650,9 +689,10 @@ const PAGES = {
         try {
           const r = await api("POST", "target/test", { target: t });
           const repoTxt = { new: "Hier wird beim ersten Backup ein neues verschlüsseltes Repository angelegt.",
+            created: "Ein neues, leeres verschlüsseltes Repository wurde angelegt.",
             exists: `Es liegt bereits ein Repository mit ${r.runs} Backup(s) dort – es wird weiterverwendet.`,
             "wrong-password": "Dort liegt ein Repository, das mit einem anderen Passwort verschlüsselt ist. Zum Öffnen wird das alte Backup-Passwort (oder der Notfallschlüssel) benötigt." }[r.repo];
-          result.replaceChildren(h("div", { class: "notice " + (r.repo === "wrong-password" ? "warn" : "info") }, "✔ Verbunden und beschreibbar · " + fmtBytes(r.free) + " frei. ", repoTxt));
+          result.replaceChildren(h("div", { class: "notice " + (r.repo === "wrong-password" ? "warn" : "info") }, "✔ Verbunden und beschreibbar. " + (r.free ? fmtBytes(r.free) + " frei. " : ""), repoTxt));
         } catch (e) { result.replaceChildren(h("div", { class: "notice bad" }, e.message)); }
       });
       box.append(h("h2", {}, orig.id ? "Ziel bearbeiten" : "Ziel hinzufügen"), body, result,
@@ -669,8 +709,8 @@ const PAGES = {
         ...(c.targets.length ? c.targets.map((t) => {
           const x = stt.get(t.id);
           return h("div", { class: "card", style: "background:var(--panel2);margin-bottom:12px;box-shadow:none" },
-            h("div", { class: "row" }, h("b", {}, t.name), h("span", { class: "pill" }, { folder: "Ordner", smb: "SMB", nfs: "NFS" }[t.kind]),
-              x && x.error ? h("span", { class: "pill bad" }, "nicht erreichbar") : x && x.exists ? h("span", { class: "pill ok" }, fmtBytes(x.free) + " frei") : null,
+            h("div", { class: "row" }, h("b", {}, t.name), h("span", { class: "pill" }, { folder: "Ordner", smb: "SMB", nfs: "NFS", sftp: "SFTP", s3: "S3" }[t.kind]),
+              x && x.error ? h("span", { class: "pill bad" }, "nicht erreichbar") : x && x.exists ? h("span", { class: "pill ok" }, x.free ? fmtBytes(x.free) + " frei" : "erreichbar") : null,
               !t.enabled ? h("span", { class: "pill warn" }, "pausiert") : null,
               h("span", { class: "spacer" }),
               h("button", { class: "btn sm", onclick: () => { t.enabled = !t.enabled; saveTargets(); } }, t.enabled ? "Pausieren" : "Aktivieren"),
@@ -679,7 +719,10 @@ const PAGES = {
                 h("p", {}, `„${t.name}“ wird aus der Liste entfernt. Die dort gespeicherten Backups bleiben unverändert liegen und lassen sich später wieder als Ziel hinzufügen.`),
                 h("div", { class: "row" }, h("span", { class: "spacer" }), h("button", { class: "btn", onclick: close }, "Abbrechen"),
                   h("button", { class: "btn danger solid", onclick: () => { c.targets = c.targets.filter((y) => y.id !== t.id); close(); saveTargets(); } }, "Entfernen")))) }, "Entfernen")),
-            h("div", { class: "muted", style: "margin-top:6px" }, t.kind === "folder" ? t.path : `${t.kind === "nfs" ? "" : "//"}${t.host}${t.kind === "nfs" ? ":" : "/"}${t.share}${t.subpath ? "/" + t.subpath : ""}`),
+            h("div", { class: "muted", style: "margin-top:6px" }, t.kind === "folder" ? t.path
+              : t.kind === "s3" ? `s3://${t.endpoint}/${t.bucket}${t.prefix ? "/" + t.prefix : ""}`
+              : t.kind === "sftp" ? `sftp://${t.user}@${t.host}${t.port && t.port !== 22 ? ":" + t.port : ""}/${(t.path || "").replace(/^\//, "")}`
+              : `${t.kind === "nfs" ? "" : "//"}${t.host}${t.kind === "nfs" ? ":" : "/"}${t.share}${t.subpath ? "/" + t.subpath : ""}`),
             x && x.error ? h("div", { class: "notice bad", style: "margin-top:8px" }, x.error) : null);
         }) : [h("div", { class: "empty" }, "Noch kein Ziel. Lege ein Ziel an, bevor du das erste Backup startest.")]),
         h("div", { class: "row" }, h("button", { class: "btn primary", onclick: () => editTarget(tpl()) }, "+ Ziel hinzufügen"),
@@ -716,17 +759,17 @@ const PAGES = {
       const r = c.restore_test, last = S.status && S.status.restore_test;
       rtBox.replaceChildren(
         h("p", { class: "muted", style: "margin-top:0" }, "Eine Prüfsumme sagt nur, dass die Datei unverändert ist – nicht, dass sich das Backup auch wiederherstellen lässt. Der Restore-Test liest das Backup wirklich (Archive komplett, Datenbank-Dumps, SQLite-Integritätsprüfung) und entpackt zufällige Dateien zur Probe. Bei Fehlern kommt eine Benachrichtigung."),
-        sw("Regelmäßig testen", "Prüft automatisch das neueste Backup.", "enabled", r),
+        sw("Regelmäßig testen", "Prüft automatisch das neueste Backup (oder ein zufälliges).", "enabled", r),
         h("div", { class: "grid", style: "grid-template-columns:repeat(auto-fit,minmax(180px,1fr))" },
           h("div", { class: "field" }, h("label", { class: "f" }, "Uhrzeit"), h("input", { type: "time", value: r.time, oninput: (e) => { r.time = e.target.value; } })),
           h("div", { class: "field" }, h("label", { class: "f" }, "Stichproben je Archiv"), h("input", { type: "number", min: 1, max: 100, value: r.sample, oninput: (e) => { r.sample = parseInt(e.target.value || "10", 10); } })),
           h("div", { class: "field" }, h("label", { class: "f" }, "Welches Backup?"), h("select", { onchange: (e) => { r.which = e.target.value; } },
             [["latest", "Das neueste"], ["random", "Ein zufälliges (testet auch ältere)"]].map(([v, t]) => h("option", { value: v, selected: r.which === v }, t)))),
-          h("div", { class: "field" }, h("label", { class: "f" }, "Komplett lesen bis (GB)"), h("input", { type: "number", min: 1, value: r.max_deep_gb, oninput: (e) => { r.max_deep_gb = parseInt(e.target.value || "50", 10); } }))),
+          h("div", { class: "field" }, h("label", { class: "f" }, "Daten prüfen (% je Test)"), h("input", { type: "number", min: 0, max: 100, value: r.read_percent == null ? 5 : r.read_percent, oninput: (e) => { r.read_percent = parseInt(e.target.value || "0", 10); } }))),
         h("div", { class: "field" }, h("label", { class: "f" }, "Wochentage"),
           h("div", { class: "days" }, dayNames.map((n, d) => h("label", {}, h("input", { type: "checkbox", checked: r.days.includes(d),
             onchange: (e) => { const x = new Set(r.days); e.target.checked ? x.add(d) : x.delete(d); r.days = [...x].sort(); } }), h("span", {}, n))))),
-        h("div", { class: "muted", style: "font-size:12.5px;margin-bottom:12px" }, "Größere Archive werden nur anhand der ersten 20.000 Einträge gelesen. Verschlüsselte Backups lassen sich zeitgesteuert nur per Prüfsumme testen – den privaten Schlüssel speichert der Server bewusst nicht."),
+        h("div", { class: "muted", style: "font-size:12.5px;margin-bottom:12px" }, "Je Test wird ein Teil der gespeicherten Daten komplett gelesen (bei Cloud-Zielen verursacht das Datenverkehr – klein halten). Zusätzlich werden zufällige Dateien je Quelle zurückgeholt und geprüft. Für alte Archive (Altformat) gilt: verschlüsselte nur per Prüfsumme, den privaten Schlüssel speichert der Server bewusst nicht."),
         h("div", { class: "row" },
           h("button", { class: "btn", onclick: () => modal((box, close) => {
             let key = "";

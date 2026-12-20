@@ -22,8 +22,8 @@ Verschlüsselung: restic (AES-256, Poly1305). **Backup-Passwort** liegt in `/con
 - [x] Image enthält restic 0.20.0 (festgelegte Prüfsumme).
 - [x] Ziele Ordner/USB/SMB/NFS: Zielverwaltung in den Einstellungen, Migration des alten Einzelziels, Backup-Passwort, Notfallschlüssel
 - [x] Backup (mehrere Ziele), Wiederherstellen (ganz/einzelne Ordner), Datenbank-Dumps (Backup und Einspielen), Prüfen, Löschen, Aufbewahrung, Zeitplan/Benachrichtigung/Ping
-- [ ] S3 und SFTP als Ziele
-- [ ] Restore-Test für restic-Läufe (vorerst nur `restic check` mit 10 % der Daten)
+- [x] S3 und SFTP (über rclone, mit festgelegter Server-Identität) als Ziele
+- [x] Restore-Test für restic-Läufe (check mit Anteil der Daten, Stichproben-Restore, Dump-Prüfung)
 - [ ] Rescue-ISO mit restic
 - [ ] neue Oberfläche, Einrichtungsassistent, Notfallschlüssel
 - [ ] OneDrive/Google Drive (rclone)
