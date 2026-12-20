@@ -121,18 +121,11 @@ authentifiziert – Manipulationen werden erkannt). Einrichtung unter *Einstellu
 
 ### 1. Docker-Container auf dem laufenden Unraid (tägliche Backups, Zeitplan)
 
-Per SSH/Terminal auf dem Unraid-Server:
+Das Image liegt in der GitHub-Registry: `ghcr.io/alexanderschubert/unraid-backup` (`:latest` = freigegebener Stand, `:dev` = Testversion).
+Vorlage für Unraid: `docker/unraid-template.xml` (nach `/boot/config/plugins/dockerMan/templates-user/` kopieren, dann *Docker → Add Container*).
+Solange das Paket privat ist, ist vorher `docker login ghcr.io` nötig. Schritt für Schritt (auch für die Testversion): [docs/INSTALL-DEV.md](docs/INSTALL-DEV.md).
 
-```bash
-# Projektordner z. B. nach /mnt/user/appdata/unraid-backup-src kopieren, dann:
-cd /mnt/user/appdata/unraid-backup-src
-docker build -f docker/Dockerfile -t unraid-backup .
-cp docker/unraid-template.xml /boot/config/plugins/dockerMan/templates-user/my-unraid-backup.xml
-```
-
-Danach im Unraid-Tab *Docker* → *Add Container* → Template **unraid-backup** wählen → Apply.
-GUI: `http://<unraid-ip>:8787`. Backup-Ziel standardmäßig `/mnt/user/backups` (besser: ein
-Share auf anderen Platten oder per Unassigned Devices/SMB auf ein externes Gerät).
+GUI: `http://<unraid-ip>:8787`. Beim ersten Start führt ein Assistent durch Notfallschlüssel, Backup-Ziel und Auswahl.
 
 Alternativ: `docker compose -f docker/docker-compose.yml up -d --build`.
 

@@ -32,6 +32,7 @@ if not (os.path.isdir(_cfg_dir) and os.access(_cfg_dir, os.W_OK)):
 CONFIG_DIR = _cfg_dir
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 STATE_FILE = os.path.join(CONFIG_DIR, "state.json")
+HISTORY_FILE = os.path.join(CONFIG_DIR, "history.json")
 runs.configure(CONFIG_DIR)
 
 JOBS = engine.JobManager()
@@ -214,11 +215,55 @@ def monitor_ping(job, event, message=""):
         job.say("Ping-Überwachung fehlgeschlagen (%s): %s" % (event, e), "warn")
 
 
+_hist_lock = threading.Lock()
+HISTORY_MAX = 150
+HISTORY_LOG_LINES = 400
+
+
+def load_history():
+    try:
+        with open(HISTORY_FILE) as f:
+            h = json.load(f)
+        return h if isinstance(h, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def record_history(job):
+    """Hält jeden abgeschlossenen Lauf (Backup, Restore, Prüfung, Restore-Test) mit seinem Protokoll fest."""
+    if job.state not in ("done", "error", "cancelled"):
+        return
+    log = job.log
+    if len(log) > HISTORY_LOG_LINES:        # Anfang und Ende behalten
+        log = log[:100] + [{"t": log[100]["t"], "level": "info", "msg": "… %d Zeilen ausgelassen …" % (len(log) - HISTORY_LOG_LINES)}] + log[-(HISTORY_LOG_LINES - 101):]
+    res = job.result or {}
+    entry = {"id": job.id, "kind": job.kind, "title": job.title, "state": job.state, "error": job.error,
+             "started": job.started, "finished": job.finished or time.time(),
+             "bytes": res.get("bytes"), "warnings": sum(1 for l in job.log if l["level"] == "warn"),
+             "summary": {k: res[k] for k in ("name", "archives", "dumps", "files_sampled", "problems") if k in res},
+             "log": [{"t": round(l["t"], 1), "level": l["level"], "msg": l["msg"][:500]} for l in log]}
+    with _hist_lock:
+        h = load_history()
+        h.insert(0, entry)
+        save_json(HISTORY_FILE, h[:HISTORY_MAX])
+
+
+def emergency_sheet(cfg):
+    """Daten für das druckbare Notfallblatt (Schlüssel, Ziele – ohne Zugangsdaten)."""
+    return {"key": runs.read_emergency(), "host": engine.hostname(), "date": datetime.date.today().isoformat(),
+            "unraid_version": engine.unraid_version(),
+            "targets": [{"name": t["name"], "kind": t["kind"], "where": T.describe(t)} for t in cfg.get("targets", [])]}
+
+
 def on_job_started(job):
     monitor_ping(job, "start", "Backup gestartet auf %s" % engine.hostname())
 
 
 def on_job_finished(job):
+    try:
+        record_history(job)
+    except Exception as e:  # noqa
+        print("history:", e, file=sys.stderr)
     if job.kind == "restoretest" and job.state in ("done", "error"):
         st = load_state()
         st["restore_test"] = {"at": datetime.datetime.now().isoformat(timespec="seconds"), "ok": job.state == "done",
@@ -614,11 +659,23 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     raise ValueError("Verbindung fehlgeschlagen: %s" % e)
             return self._send(200, info)
+        if path == "history" and method == "GET":
+            h = load_history()
+            if q.get("id"):
+                e = next((x for x in h if x["id"] == q["id"][0]), None)
+                if not e:
+                    raise ValueError("Eintrag nicht gefunden")
+                return self._send(200, e)
+            return self._send(200, [{k: v for k, v in x.items() if k != "log"} for x in h])
         if path == "crypto/emergency" and method == "GET":
             return self._send(200, {"exists": runs.emergency_exists(), "password": runs.has_passfile()})
         if path == "crypto/emergency" and method == "POST":
             if JOBS.busy():
                 raise engine.Busy()
+            if body.get("action") == "sheet":
+                if body.get("confirm") is not True:
+                    raise ValueError("Bestätigung fehlt")
+                return self._send(200, emergency_sheet(raw))
             if body.get("action") == "show":
                 if body.get("confirm") is not True:
                     raise ValueError("Bestätigung fehlt")
