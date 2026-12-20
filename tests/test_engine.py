@@ -354,5 +354,89 @@ assert "start:backup" in ev and "finish:done" in ev, ev
 srv.shutdown()
 print("Ping-Überwachung OK")
 
+# ---- Restore-Test ----
+def run(kind, fn):
+    j = mgr.start(kind, kind, fn)
+    while j.state == "running": time.sleep(0.05)
+    return j
+# kleine Menge zusätzlicher Dateien, damit Stichproben etwas zu tun haben
+for i in range(30):
+    w(appdata + "/stichprobe/f%02d.txt" % i, ("inhalt %d\n" % i) * 50)
+cfgt = engine.default_config(); cfgt["compression"] = "gzip"; cfgt["stop_containers"] = False
+cfgt["destination"] = os.path.join(root, "dest-rt"); cfgt["db_dumps"] = {"enabled": False, "sqlite": False, "skip": []}
+cfgt["restore_test"] = {"enabled": True, "time": "05:00", "days": [6], "sample": 5, "which": "latest", "max_deep_gb": 50}
+assert run("backup", lambda j: engine.run_backup(j, cfgt, ["flash", "appdata", "libvirt"])).state == "done"
+bt = engine.list_backups(cfgt)[0]["name"]
+j = run("restoretest", lambda j: engine.run_restore_test(j, cfgt))
+assert j.state == "done", j.error
+assert j.result["archives"] == 3 and j.result["files_sampled"] >= 3 and j.result["checksum_only"] == 0 and not j.result["problems"], j.result
+assert j.result["backup"] == bt
+# sehr großes Archiv: nur die ersten Einträge (max_deep_gb ist ganzzahlig -> direkt über die Funktion prüfen)
+r = engine._test_tar(j, os.path.join(engine.resolve_backup(cfgt, bt), "appdata.tar.gz"), None, False, 10 << 40, 5, 1 << 30)
+assert r["partial"] is False       # nur 30 Dateien < 20000-Grenze
+# manipuliertes Archiv: Prüfsumme schlägt an
+ap = os.path.join(engine.resolve_backup(cfgt, bt), "appdata.tar.gz")
+orig = open(ap, "rb").read()
+d = bytearray(orig); d[len(d) // 2] ^= 0xFF; open(ap, "wb").write(d)
+j = run("restoretest", lambda j: engine.run_restore_test(j, cfgt, bt))
+assert j.state == "error" and "appdata" in j.error and "Prüfsumme" in j.error, j.error
+# Archiv mit passender Prüfsumme, aber abgeschnitten (z. B. Fehler beim Schreiben): Lesen schlägt an
+trunc = orig[: len(orig) // 2]
+open(ap, "wb").write(trunc)
+mp = os.path.join(engine.resolve_backup(cfgt, bt), "manifest.json")
+mj = json.load(open(mp))
+for it in mj["items"]:
+    if it["id"] == "appdata":
+        it["sha256"] = __import__("hashlib").sha256(trunc).hexdigest()
+json.dump(mj, open(mp, "w"))
+j = run("restoretest", lambda j: engine.run_restore_test(j, cfgt, bt))
+assert j.state == "error" and "appdata" in j.error and "Prüfsumme" not in j.error, j.error
+# fehlende Datei
+os.unlink(ap)
+j = run("restoretest", lambda j: engine.run_restore_test(j, cfgt, bt))
+assert j.state == "error" and "fehlt" in j.error
+# kein Backup
+cfge = dict(cfgt); cfge["destination"] = os.path.join(root, "leer")
+j = run("restoretest", lambda j: engine.run_restore_test(j, cfge))
+assert j.state == "error" and "kein Backup" in j.error
+# Datenbank-Dumps (gefälschtes docker noch im PATH? -> eigener PATH-Block)
+os.environ["PATH"] = fake + ":" + oldpath
+cfgt["db_dumps"] = {"enabled": True, "sqlite": engine.which("sqlite3") is not None, "skip": ["broken"]}
+assert run("backup", lambda j: engine.run_backup(j, cfgt, ["appdata"])).state == "done"
+bd = engine.list_backups(cfgt)[0]["name"]
+j = run("restoretest", lambda j: engine.run_restore_test(j, cfgt, bd))
+assert j.state == "done", j.error
+assert j.result["dumps"] >= 2, j.result
+# defekter Dump mit passender Prüfsumme
+mj = json.load(open(os.path.join(engine.resolve_backup(cfgt, bd), "manifest.json")))
+pgf = [x for x in mj["databases"] if x.get("container") == "pg1"][0]["file"]
+junk = __import__("gzip").compress(b"das ist kein sql\n" * 10)
+open(os.path.join(engine.resolve_backup(cfgt, bd), pgf), "wb").write(junk)
+for x in mj["databases"]:
+    if x["file"] == pgf: x["sha256"] = __import__("hashlib").sha256(junk).hexdigest()
+json.dump(mj, open(os.path.join(engine.resolve_backup(cfgt, bd), "manifest.json"), "w"))
+j = run("restoretest", lambda j: engine.run_restore_test(j, cfgt, bd))
+assert j.state == "error" and "SQL-Dump" in j.error, j.error
+os.environ["PATH"] = oldpath
+# verschlüsselt: ohne Schlüssel nur Prüfsumme, mit Schlüssel vollständig, mit falschem Schlüssel Fehler
+if engine.which("age"):
+    kp2 = subprocess.run(["age-keygen"], capture_output=True, text=True)
+    pub2 = [l for l in (kp2.stdout + kp2.stderr).splitlines() if "age1" in l and "AGE-SECRET" not in l][0].split()[-1]
+    priv2 = [l for l in kp2.stdout.splitlines() if l.startswith("AGE-SECRET-KEY-")][0]
+    kp3 = subprocess.run(["age-keygen"], capture_output=True, text=True)
+    wrong2 = [l for l in kp3.stdout.splitlines() if l.startswith("AGE-SECRET-KEY-")][0]
+    cfgt["db_dumps"]["enabled"] = False
+    cfgt["encryption"] = {"enabled": True, "recipient": pub2}
+    assert run("backup", lambda j: engine.run_backup(j, cfgt, ["flash", "appdata"])).state == "done"
+    be = engine.list_backups(cfgt)[0]["name"]
+    j = run("restoretest", lambda j: engine.run_restore_test(j, cfgt, be))
+    assert j.state == "done" and j.result["checksum_only"] == 2 and j.result["archives"] == 0, (j.state, j.error, j.result)
+    j = run("restoretest", lambda j: engine.run_restore_test(j, cfgt, be, priv2))
+    assert j.state == "done" and j.result["archives"] == 2 and j.result["checksum_only"] == 0, (j.error, j.result)
+    j = run("restoretest", lambda j: engine.run_restore_test(j, cfgt, be, wrong2))
+    assert j.state == "error" and "Schlüssel" in j.error, j.error
+    assert not [f for f in os.listdir("/dev/shm" if os.path.isdir("/dev/shm") else "/tmp") if f.startswith(("ubkey-", "ubtest-"))], "Reste im RAM-Dateisystem"
+print("Restore-Test OK")
+
 shutil.rmtree(root)
 print("ALLE TESTS OK")
