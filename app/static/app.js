@@ -321,7 +321,7 @@ const PAGES = {
       const names = new Set((it.children || []).map((c) => c.name)), used = new Set();
       const groups = cat.filter((x) => x.dirs.some((d) => names.has(d))).map((x) => {
         x.dirs.forEach((d) => used.add(d));
-        return { title: x.name, sub: x.image || "", state: x.state, dirs: x.dirs.filter((d) => names.has(d)), other: x.other || [] };
+        return { title: x.name, icon: x.icon || "", kind: it.id === "domains" ? "vm" : "container", sub: x.image || "", state: x.state, dirs: x.dirs.filter((d) => names.has(d)), other: x.other || [] };
       });
       const orphan = [...names].filter((n) => !used.has(n));
       if (orphan.length) groups.push({ title: it.id === "appdata" ? "Weitere Ordner (gehören zu keinem Container)" : "Weitere Ordner (gehören zu keiner VM)", dirs: orphan, orphan: true, other: [] });
@@ -397,7 +397,17 @@ const PAGES = {
       const drawKids = () => {
         if (m.grp) {
           const fl = filter;
-          const rows = m.grp.groups.filter((g) => !fl || g.title.toLowerCase().includes(fl) || g.dirs.some((d) => d.toLowerCase().includes(fl))).map((g) => {
+          const sizeOf = (g) => { let t = 0; for (const d of g.dirs) t += childSize(it, d) || 0; return t; };
+          const shown = m.grp.groups.filter((g) => !fl || g.title.toLowerCase().includes(fl) || g.dirs.some((d) => d.toLowerCase().includes(fl)))
+            .sort((a, b) => (a.orphan ? 1 : 0) - (b.orphan ? 1 : 0) || (m.bySize ? sizeOf(b) - sizeOf(a) : 0));
+          const bar = h("div", { class: "kidsbar" },
+            h("span", { class: "muted" }, `${m.grp.groups.filter((g) => g.dirs.every((d) => m.kids.has(d))).length} von ${m.grp.groups.length} ausgewählt`),
+            h("span", { class: "spacer" }),
+            h("button", { class: "btn sm", onclick: () => { shown.forEach((g) => g.dirs.forEach((d) => m.kids.add(d))); m.on = true; sync(); drawKids(); drawSummary(); } }, "Alle"),
+            h("button", { class: "btn sm", onclick: () => { shown.forEach((g) => g.dirs.forEach((d) => m.kids.delete(d))); sync(); drawKids(); drawSummary(); } }, "Keine"),
+            h("button", { class: "btn sm", onclick: () => { m.bySize = !m.bySize; drawKids(); } }, m.bySize ? "Sortiert: Größe" : "Sortiert: Name"));
+          const STATE = { running: "läuft", exited: "aus", "shut off": "aus", created: "nie gestartet", paused: "pausiert" };
+          const rows = shown.map((g) => {
             const all = g.dirs.every((d) => m.kids.has(d)), some = g.dirs.some((d) => m.kids.has(d));
             const k = h("input", { type: "checkbox", checked: all });
             k.indeterminate = some && !all;
@@ -408,13 +418,16 @@ const PAGES = {
             });
             let total = 0, unknown = false;
             for (const d of g.dirs) { const v = childSize(it, d); if (v == null) unknown = true; else total += v; }
-            return h("label", { class: "kid" }, k,
-              h("span", { class: "nm" }, g.title, g.state ? h("span", { class: "pill " + (g.state === "running" ? "ok" : ""), style: "margin-left:8px" }, g.state === "running" ? "läuft" : g.state === "exited" || g.state === "shut off" ? "aus" : g.state) : null,
-                h("span", { class: "muted", style: "display:block;font-size:12.5px;font-weight:400" }, [g.sub, g.dirs.length ? "Ordner: " + g.dirs.join(", ") : "", g.other.length ? "weitere Daten (nicht enthalten): " + g.other.join(", ") : ""].filter(Boolean).join(" · "))),
+            const sub = [g.sub, g.dirs.length ? "Ordner: " + g.dirs.join(", ") : "", g.other.length ? "weitere Daten (nicht enthalten): " + g.other.join(", ") : ""].filter(Boolean).join(" · ");
+            return h("label", { class: "kid", title: g.title + (sub ? "\n" + sub : "") }, k,
+              g.orphan ? h("span", { class: "ava" }, "…") : h("span", { class: "ava" + (g.kind === "vm" ? " vm" : "") }, g.icon ? h("img", { src: g.icon, alt: "", loading: "lazy", referrerpolicy: "no-referrer", onerror: (e) => { e.target.remove(); } }) : null, g.title.slice(0, 1).toUpperCase()),
+              h("span", { class: "nm" }, h("b", {}, g.title), g.state ? h("span", { class: "pill " + (g.state === "running" ? "ok" : ""), style: "margin-left:8px" }, STATE[g.state] || g.state) : null,
+                h("span", { class: "muted sub" }, sub)),
               h("span", { class: "sz" }, (unknown ? "≥ " : "") + fmtBytes(total)));
           });
-          const extra = m.grp.noData.length ? [h("div", { class: "muted", style: "padding:10px 14px;font-size:12.5px" },
+          const extra = m.grp.noData.length ? [h("div", { class: "muted nodata" },
             `Ohne eigene Daten in ${it.id}: ${m.grp.noData.map((x) => x.name).join(", ")} – werden über ihre Docker-Vorlage wiederhergestellt.`)] : [];
+          rows.unshift(bar);
           list.replaceChildren(...rows, ...extra);
           return;
         }
