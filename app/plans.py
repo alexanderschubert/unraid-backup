@@ -188,7 +188,7 @@ def overview(cfg, containers, vms, children_of, size_of=None):
             claimed |= set(c["dirs"])
             dirs = [d for d in c["dirs"] if d in kids]
             out[lst].append({"key": prefix + c["name"], "kind": "container" if iid == "appdata" else "vm", "item": iid, "label": c["name"],
-                             "sub": c.get("image") or c.get("state", ""), "state": c.get("state", ""), "dirs": dirs, "other": c.get("other", []),
+                             "sub": c.get("image") or c.get("state", ""), "icon": c.get("icon", ""), "state": c.get("state", ""), "dirs": dirs, "other": c.get("other", []),
                              "enabled": bool(dirs) and (prefix + c["name"]) not in off, "no_data": not c["dirs"],
                              "size": total(iid, dirs), **eff(prefix + c["name"], parent=iid)})
         rest = sorted(k for k in kids if k not in claimed)

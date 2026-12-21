@@ -587,7 +587,13 @@ class Handler(BaseHTTPRequestHandler):
     def _authed(self):
         if not AUTH.enabled:
             return True
-        return AUTH.check_token(self._cookie("ub_session")) or AUTH.check_basic(self.headers.get("Authorization", ""))
+        if AUTH.check_token(self._cookie("ub_session")):
+            return True
+        # Basic nur für Skripte (curl o. ä.). Browser senden Sec-Fetch-*; ein dort gemerkter Basic-Login
+        # (aus einer älteren Version) würde sonst Anmeldeseite und Abmelden aushebeln.
+        if self.headers.get("Sec-Fetch-Mode"):
+            return False
+        return AUTH.check_basic(self.headers.get("Authorization", ""))
 
     def _session_header(self, token, life):
         secure = "; Secure" if self.headers.get("X-Forwarded-Proto", "") == "https" else ""
