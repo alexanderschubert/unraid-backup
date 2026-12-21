@@ -32,6 +32,7 @@ def env(name, default):
 
 
 BOOT = env("UB_BOOT", "/boot")
+EMHTTP = env("UB_EMHTTP", "/usr/local/emhttp/plugins")      # nur lesend; liefert die Plugin-Icons
 APPDATA = env("UB_APPDATA", "/mnt/user/appdata")
 SYSTEM = env("UB_SYSTEM", "/mnt/user/system")
 DOMAINS = env("UB_DOMAINS", "/mnt/user/domains")
@@ -413,6 +414,31 @@ def _run(cmd, timeout=20):
         return 1, ""
 
 
+def _plugin_icon(cfg, name):
+    """Icon eines Plugins: http(s)-URL aus dem <PLUGIN icon="…">-Attribut, sonst ein kleines PNG im Plugin-Ordner (als data:-URI)."""
+    pdir = os.path.join(cfg, "plugins")
+    try:
+        with open(os.path.join(pdir, name + ".plg"), encoding="utf-8", errors="replace") as f:
+            head = f.read(4096)
+        m = re.search(r"<PLUGIN\b[^>]*?\sicon=[\"']([^\"']+)[\"']", head, re.S | re.I)
+        if m and m.group(1).startswith(("http://", "https://")):
+            return m.group(1)
+    except OSError:
+        pass
+    cands = [os.path.join(EMHTTP, name, "images", name + ".png"), os.path.join(EMHTTP, name, name + ".png"),
+             os.path.join(EMHTTP, name, "images", name + ".svg")]
+    cands += [os.path.join(pdir, rel) for rel in (name + "/" + name + ".png", name + "/images/" + name + ".png", name + ".png")]
+    for fp in cands:
+        try:
+            if os.path.isfile(fp) and os.path.getsize(fp) < 80000:
+                import base64
+                with open(fp, "rb") as f:
+                    return ("data:image/svg+xml;base64," if fp.endswith(".svg") else "data:image/png;base64,") + base64.b64encode(f.read()).decode()
+        except OSError:
+            pass
+    return ""
+
+
 def inventory():
     inv = {"containers": [], "vms": [], "plugins": [], "templates": [], "shares": []}
     cfg = os.path.join(BOOT, "config")
@@ -424,6 +450,7 @@ def inventory():
             return []
 
     inv["plugins"] = names(os.path.join(cfg, "plugins"), ".plg")
+    inv["plugin_icons"] = {n: ic for n in inv["plugins"] if (ic := _plugin_icon(cfg, n))}
     inv["templates"] = names(os.path.join(cfg, "plugins", "dockerMan", "templates-user"), ".xml")
     inv["shares"] = names(os.path.join(cfg, "shares"), ".cfg")
     if which("docker"):

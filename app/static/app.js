@@ -306,7 +306,8 @@ const PAGES = {
         stat("Zeitplan", st.schedule_enabled && st.next_run ? fmtDate(st.next_run) : "Aus", st.schedule_enabled ? "nächster Lauf" : "Automatische Backups sind deaktiviert", null, "gear")),
       pv ? sourcesView(pv, cfgNow, st) : null,
       h("div", { class: "card", style: "margin-top:18px" }, h("h2", {}, `Plugins (${inv.plugins.length})`),
-        h("div", { class: "chips" }, inv.plugins.map((n) => h("span", { class: "chip" }, n)), inv.plugins.length ? null : h("span", { class: "muted" }, "nichts gefunden"))));
+        h("div", { class: "chips" }, inv.plugins.map((n) => h("span", { class: "chip", style: "gap:8px;align-items:center" },
+          h("span", { class: "ava sm" }, (inv.plugin_icons || {})[n] ? h("img", { src: inv.plugin_icons[n], alt: "", loading: "lazy", referrerpolicy: "no-referrer", onerror: (e) => { e.target.remove(); } }) : null, n.slice(0, 1).toUpperCase()), n)), inv.plugins.length ? null : h("span", { class: "muted" }, "nichts gefunden"))));
   },
 
   async backup() {
@@ -320,7 +321,7 @@ const PAGES = {
       const names = new Set((it.children || []).map((c) => c.name)), used = new Set();
       const groups = cat.filter((x) => x.dirs.some((d) => names.has(d))).map((x) => {
         x.dirs.forEach((d) => used.add(d));
-        return { title: x.name, sub: x.image || "", state: x.state, dirs: x.dirs.filter((d) => names.has(d)), other: x.other || [] };
+        return { title: x.name, icon: x.icon || "", kind: it.id === "domains" ? "vm" : "container", sub: x.image || "", state: x.state, dirs: x.dirs.filter((d) => names.has(d)), other: x.other || [] };
       });
       const orphan = [...names].filter((n) => !used.has(n));
       if (orphan.length) groups.push({ title: it.id === "appdata" ? "Weitere Ordner (gehören zu keinem Container)" : "Weitere Ordner (gehören zu keiner VM)", dirs: orphan, orphan: true, other: [] });
@@ -396,7 +397,17 @@ const PAGES = {
       const drawKids = () => {
         if (m.grp) {
           const fl = filter;
-          const rows = m.grp.groups.filter((g) => !fl || g.title.toLowerCase().includes(fl) || g.dirs.some((d) => d.toLowerCase().includes(fl))).map((g) => {
+          const sizeOf = (g) => { let t = 0; for (const d of g.dirs) t += childSize(it, d) || 0; return t; };
+          const shown = m.grp.groups.filter((g) => !fl || g.title.toLowerCase().includes(fl) || g.dirs.some((d) => d.toLowerCase().includes(fl)))
+            .sort((a, b) => (a.orphan ? 1 : 0) - (b.orphan ? 1 : 0) || (m.bySize ? sizeOf(b) - sizeOf(a) : 0));
+          const bar = h("div", { class: "kidsbar" },
+            h("span", { class: "muted" }, `${m.grp.groups.filter((g) => g.dirs.every((d) => m.kids.has(d))).length} von ${m.grp.groups.length} ausgewählt`),
+            h("span", { class: "spacer" }),
+            h("button", { class: "btn sm", onclick: () => { shown.forEach((g) => g.dirs.forEach((d) => m.kids.add(d))); m.on = true; sync(); drawKids(); drawSummary(); } }, "Alle"),
+            h("button", { class: "btn sm", onclick: () => { shown.forEach((g) => g.dirs.forEach((d) => m.kids.delete(d))); sync(); drawKids(); drawSummary(); } }, "Keine"),
+            h("button", { class: "btn sm", onclick: () => { m.bySize = !m.bySize; drawKids(); } }, m.bySize ? "Sortiert: Größe" : "Sortiert: Name"));
+          const STATE = { running: "läuft", exited: "aus", "shut off": "aus", created: "nie gestartet", paused: "pausiert" };
+          const rows = shown.map((g) => {
             const all = g.dirs.every((d) => m.kids.has(d)), some = g.dirs.some((d) => m.kids.has(d));
             const k = h("input", { type: "checkbox", checked: all });
             k.indeterminate = some && !all;
@@ -407,13 +418,16 @@ const PAGES = {
             });
             let total = 0, unknown = false;
             for (const d of g.dirs) { const v = childSize(it, d); if (v == null) unknown = true; else total += v; }
-            return h("label", { class: "kid" }, k,
-              h("span", { class: "nm" }, g.title, g.state ? h("span", { class: "pill " + (g.state === "running" ? "ok" : ""), style: "margin-left:8px" }, g.state === "running" ? "läuft" : g.state === "exited" || g.state === "shut off" ? "aus" : g.state) : null,
-                h("span", { class: "muted", style: "display:block;font-size:12.5px;font-weight:400" }, [g.sub, g.dirs.length ? "Ordner: " + g.dirs.join(", ") : "", g.other.length ? "weitere Daten (nicht enthalten): " + g.other.join(", ") : ""].filter(Boolean).join(" · "))),
+            const sub = [g.sub, g.dirs.length ? "Ordner: " + g.dirs.join(", ") : "", g.other.length ? "weitere Daten (nicht enthalten): " + g.other.join(", ") : ""].filter(Boolean).join(" · ");
+            return h("label", { class: "kid", title: g.title + (sub ? "\n" + sub : "") }, k,
+              g.orphan ? h("span", { class: "ava" }, "…") : h("span", { class: "ava" + (g.kind === "vm" ? " vm" : "") }, g.icon ? h("img", { src: g.icon, alt: "", loading: "lazy", referrerpolicy: "no-referrer", onerror: (e) => { e.target.remove(); } }) : null, g.title.slice(0, 1).toUpperCase()),
+              h("span", { class: "nm" }, h("b", {}, g.title), g.state ? h("span", { class: "pill " + (g.state === "running" ? "ok" : ""), style: "margin-left:8px" }, STATE[g.state] || g.state) : null,
+                h("span", { class: "muted sub" }, sub)),
               h("span", { class: "sz" }, (unknown ? "≥ " : "") + fmtBytes(total)));
           });
-          const extra = m.grp.noData.length ? [h("div", { class: "muted", style: "padding:10px 14px;font-size:12.5px" },
+          const extra = m.grp.noData.length ? [h("div", { class: "muted nodata" },
             `Ohne eigene Daten in ${it.id}: ${m.grp.noData.map((x) => x.name).join(", ")} – werden über ihre Docker-Vorlage wiederhergestellt.`)] : [];
+          rows.unshift(bar);
           list.replaceChildren(...rows, ...extra);
           return;
         }
@@ -642,17 +656,22 @@ const PAGES = {
     };
     const NTYPES = { ntfy: "ntfy", gotify: "Gotify", telegram: "Telegram", discord: "Discord", webhook: "Webhook (JSON)", smtp: "E-Mail (SMTP)" };
     const nBox = h("div", {});
+    (c.notify.targets || []).forEach((t) => { t.collapsed = true; });
     const drawNotify = () => {
       const n = c.notify;
       nBox.replaceChildren(
         sw("Bei Erfolg benachrichtigen", "Nach jedem erfolgreichen Backup oder Restore.", "on_success", n),
         sw("Bei Fehlern benachrichtigen", "Empfohlen. Sofort, wenn etwas schiefgeht.", "on_error", n),
         ...n.targets.map((t, ix) => h("div", { class: "card", style: "background:var(--panel2);margin-bottom:12px;box-shadow:none" },
-          h("div", { class: "row", style: "margin-bottom:12px" }, h("span", { class: "pill" }, NTYPES[t.type]),
-            h("input", { type: "text", value: t.name || "", placeholder: "Name (optional)", style: "max-width:220px", oninput: (e) => { t.name = e.target.value; } }),
+          h("div", { class: "row", style: t.collapsed ? "" : "margin-bottom:12px" },
+            h("button", { class: "btn sm", title: t.collapsed ? "Aufklappen" : "Einklappen", onclick: () => { t.collapsed = !t.collapsed; drawNotify(); } }, t.collapsed ? "▸" : "▾"),
+            h("span", { class: "pill" }, NTYPES[t.type]),
+            t.collapsed ? h("b", {}, t.name || NTYPES[t.type]) : null,
+            t.collapsed ? h("span", { class: "muted" }, t.url || t.topic || t.host || t.to || "") : null,
+            t.collapsed ? null : h("input", { type: "text", value: t.name || "", placeholder: "Name (optional)", style: "max-width:220px", oninput: (e) => { t.name = e.target.value; } }),
             h("span", { class: "spacer" }),
             h("button", { class: "btn sm danger", onclick: () => { n.targets.splice(ix, 1); drawNotify(); } }, "Entfernen")),
-          h("div", { class: "grid", style: "grid-template-columns:repeat(auto-fit,minmax(200px,1fr))" },
+          t.collapsed ? null : h("div", { class: "grid", style: "grid-template-columns:repeat(auto-fit,minmax(200px,1fr))" },
             NFIELDS[t.type].map(([k, label, kind]) => h("div", {}, h("label", { class: "f" }, label),
               kind === "security"
                 ? h("select", { onchange: (e) => { t[k] = e.target.value; } },
@@ -930,12 +949,12 @@ const PAGES = {
         c.items.push({ id: "custom" + (c.items.length + 1), label: "Eigener Ordner", path: "/mnt/user/", enabled: true, sparse: false, builtin: false, exclude: [] }); drawItems();
       } }, "+ Eigenen Ordner hinzufügen"));
     drawItems();
-    const snap = () => JSON.stringify(c);
+    const snap = () => JSON.stringify(c, (k, v) => (k === "collapsed" ? undefined : v));
     let saved = snap();
     S.dirty = () => snap() !== saved;
     const saveAll = guard(async () => {
       S.config = await api("PUT", "config", c);
-      c.notify = JSON.parse(JSON.stringify(S.config.notify));       // gespeicherter Stand (Geheimnisse nur als „gespeichert“)
+      c.notify = JSON.parse(JSON.stringify(S.config.notify)); c.notify.targets.forEach((t) => { t.collapsed = true; });       // gespeicherter Stand (Geheimnisse nur als „gespeichert“)
       saved = snap(); drawNotify();
       toast("Gespeichert"); S.status = await get("status");
     });
