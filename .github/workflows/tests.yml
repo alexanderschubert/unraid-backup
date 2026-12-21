@@ -33,3 +33,6 @@ jobs:
 
       - name: Anmeldung
         run: python3 tests/test_auth.py
+
+      - name: Zeitpläne je Quelle
+        run: python3 tests/test_plans.py

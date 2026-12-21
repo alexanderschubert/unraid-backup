@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import engine  # noqa: E402
 import auth  # noqa: E402
 import notify  # noqa: E402
+import plans  # noqa: E402
 import runs  # noqa: E402
 import targets as T  # noqa: E402
 from netmount import HOST_RE, validate_share, share_source, mounted_source, mount_network  # noqa: E402
@@ -48,7 +49,7 @@ def load_config():
     try:
         with open(CONFIG_FILE) as f:
             saved = json.load(f)
-        for k in ("destination", "compression", "retention", "stop_containers", "stop_vms", "schedule", "notify", "encryption", "db_dumps", "monitor", "restore_test", "exclude_dirs"):
+        for k in ("destination", "compression", "retention", "stop_containers", "stop_vms", "schedule", "notify", "encryption", "db_dumps", "monitor", "restore_test", "exclude_dirs", "schedules", "plans", "sources_off"):
             if k in saved:
                 cfg[k] = saved[k]
         if isinstance(saved.get("share"), dict):
@@ -142,6 +143,7 @@ def sanitize_config(c):
             out.append(T.sanitize(t, old.get(t["id"])))
         cfg["targets"], cfg["targets_set"] = out, True
         runs.invalidate()
+    plans.sanitize(c, cfg)
     dbd = c.get("db_dumps")
     if isinstance(dbd, dict):
         cfg["db_dumps"] = {"enabled": bool(dbd.get("enabled")), "sqlite": bool(dbd.get("sqlite")),
@@ -336,17 +338,52 @@ JOBS.on_start = on_job_started
 # --------------------------------------------------------------------------
 # Scheduler
 # --------------------------------------------------------------------------
-def next_run(cfg, now=None):
-    s = cfg["schedule"]
-    if not s.get("enabled") or not s.get("days"):
+def next_run_of(sched, now=None):
+    if not sched.get("enabled") or not sched.get("days"):
         return None
     now = now or datetime.datetime.now()
-    hh, mm = map(int, s["time"].split(":"))
+    hh, mm = map(int, sched["time"].split(":"))
     for add in range(8):
         d = (now + datetime.timedelta(days=add)).replace(hour=hh, minute=mm, second=0, microsecond=0)
-        if d > now and d.weekday() in s["days"]:
+        if d > now and d.weekday() in sched["days"]:
             return d
     return None
+
+
+def next_run(cfg, now=None):
+    """Nächster geplanter Lauf über alle Zeitpläne."""
+    runs_ = [r for r in (next_run_of(x, now) for x in plans.schedule_list(cfg)) if r]
+    return min(runs_) if runs_ else None
+
+
+def _children_of(it):
+    return engine.list_children(it["path"])
+
+
+def plan_groups(cfg, schedule=None, include_off=False):
+    return plans.groups(cfg, engine.containers_catalog(), engine.vms_catalog(), _children_of, schedule=schedule, include_off=include_off)
+
+
+def run_groups(job, cfg, grps, plan):
+    """Führt die Läufe einer Gruppenliste nacheinander aus; ein Fehler stoppt die übrigen nicht."""
+    if not grps:
+        raise RuntimeError("Keine aktive Quelle für diesen Plan.")
+    errs = []
+    for i, g in enumerate(grps, 1):
+        job.say("Lauf %d von %d (%s, %d Quelle(n))" % (i, len(grps), plan, len(g["keys"])))
+        try:
+            runs.run_backup(job, cfg, g["ids"], g["selection"], g["targets"], plan)
+        except engine.Cancelled:
+            raise
+        except Exception as e:  # noqa
+            errs.append(str(e))
+            job.say("FEHLER: %s" % e, "error")
+    if errs:
+        raise RuntimeError("; ".join(errs[:3]))
+
+
+_pending = []
+_pending_lock = threading.Lock()
 
 
 def restore_test_due(cfg, now):
@@ -377,24 +414,39 @@ def scheduler_loop():
                         JOBS.start("restoretest", "Geplanter Restore-Test", scheduled_test)
                     except engine.Busy:
                         pass
-            s = cfg["schedule"]
-            if not s.get("enabled"):
-                continue
+            # fällige Zeitpläne vormerken (je Minute und Zeitplan nur einmal) und nacheinander starten
             now = datetime.datetime.now()
-            if now.strftime("%H:%M") != s["time"] or now.weekday() not in s["days"]:
-                continue
-            key = now.strftime("%Y-%m-%d %H:%M")
             st = load_state()
-            if st.get("last_scheduled") == key:
-                continue
-            st["last_scheduled"] = key
-            save_json(STATE_FILE, st)
-            ids = [i["id"] for i in cfg["items"] if i.get("enabled")]
+            changed = False
+            for sc in plans.schedule_list(cfg):
+                if not sc["enabled"] or not sc["days"] or now.strftime("%H:%M") != sc["time"] or now.weekday() not in sc["days"]:
+                    continue
+                key = now.strftime("%Y-%m-%d %H:%M")
+                if st.get("last_scheduled_" + sc["id"]) == key:
+                    continue
+                st["last_scheduled_" + sc["id"]] = key
+                changed = True
+                with _pending_lock:
+                    if sc["id"] not in _pending:
+                        _pending.append(sc["id"])
+            if changed:
+                save_json(STATE_FILE, st)
+            with _pending_lock:
+                nxt = _pending[0] if _pending and not JOBS.busy() else None
+            if nxt:
+                sid = nxt
+                grps = plan_groups(cfg, schedule=sid)
+                ecfg = cfg
 
-            def scheduled(job, cfg=cfg, ids=ids):
-                job.say("Geplanter Lauf")
-                runs.run_backup(job, cfg, ids, default_selection(cfg, ids))
-            JOBS.start("backup", "Geplantes Backup", scheduled)
+                def scheduled(job, c=ecfg, g=grps, p=sid):
+                    job.say("Geplanter Lauf (%s)" % p)
+                    run_groups(job, c, g, p)
+                try:
+                    JOBS.start("backup", "Geplantes Backup" + ("" if sid == "standard" else " (%s)" % sid), scheduled)
+                    with _pending_lock:
+                        _pending.remove(sid)
+                except engine.Busy:
+                    pass
         except engine.Busy:
             pass
         except Exception as e:  # noqa
@@ -773,6 +825,11 @@ class Handler(BaseHTTPRequestHandler):
             pw = body.get("password") or raw["share"].get("password", "")
             return self._send(200, {"shares": list_smb_shares(str(body.get("host", "")).strip(), str(body.get("user", "")), pw)})
         cfg = effective(raw, strict=False)
+        if path == "plans" and method == "GET":
+            ov = plans.overview(cfg, engine.containers_catalog(), engine.vms_catalog(), _children_of,
+                                size_of=lambda iid, d: engine.SIZES.get(iid + "/" + d, os.path.join(next(i["path"] for i in cfg["items"] if i["id"] == iid), d)))
+            ov["schedules"] = [dict(x, next=(next_run_of(x).isoformat() if next_run_of(x) else None)) for x in ov["schedules"]]
+            return self._send(200, ov)
         if path == "sources" and method == "GET":
             return self._send(200, {"containers": engine.containers_catalog(), "vms": engine.vms_catalog()})
         if path == "items" and method == "GET":
@@ -808,6 +865,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "inventory" and method == "GET":
             return self._send(200, engine.inventory())
         if path == "backup/start" and method == "POST":
+            all_now = not body.get("items")
             ids = body.get("items") or [i["id"] for i in cfg["items"] if i.get("enabled")]
             if isinstance(body.get("selection"), dict):
                 sel = {k: [str(x) for x in v] for k, v in body["selection"].items() if isinstance(v, list)}
@@ -829,7 +887,10 @@ class Handler(BaseHTTPRequestHandler):
             tids = [x for x in body.get("targets", []) if isinstance(x, str)] or None
 
             def run(j):
-                runs.run_backup(j, cfg, ids, sel, tids)
+                if all_now:                                  # „Jetzt sichern“ ohne Auswahl: alle aktiven Quellen, je nach eigenem Plan
+                    run_groups(j, cfg, plan_groups(cfg, include_off=True), "manual")
+                else:
+                    runs.run_backup(j, cfg, ids, sel, tids, "manual")
                 if j.result and j.result.get("avg_speed"):
                     st = load_state()
                     st["last_speed"] = j.result["avg_speed"]
@@ -950,7 +1011,7 @@ class Handler(BaseHTTPRequestHandler):
             "targets": tstat, "boot": engine.boot_info(),
             "backups": len(last), "last_backup": last[0] if last else None,
             "next_run": nr.isoformat() if nr else None,
-            "schedule_enabled": cfg["schedule"].get("enabled", False),
+            "schedule_enabled": any(x["enabled"] for x in plans.schedule_list(cfg)),
             "tools": {n: bool(engine.which(n)) for n in ("zstd", "docker", "virsh", "pigz", "age", "restic")},
             "encryption": True, "emergency_key": runs.emergency_exists(),
             "gnu_tar": engine.TAR_GNU, "auth": AUTH.enabled, "auth_source": AUTH.source,

@@ -263,3 +263,18 @@ body.bare .shell{grid-template-columns:1fr}body.bare .side{display:none}
 .login-card h1{text-align:center;margin-bottom:4px}
 .login-card>p{text-align:center;margin-bottom:22px}
 .logo-login{display:block;margin:0 auto 16px;width:64px;height:64px;border-radius:19px;box-shadow:0 10px 28px color-mix(in srgb,var(--accent) 40%,transparent)}
+
+/* ---------- Quellenlisten der Übersicht ---------- */
+.list{display:flex;flex-direction:column;padding:6px 20px}
+.item{display:grid;grid-template-columns:44px minmax(200px,1.5fr) minmax(220px,1.2fr) minmax(150px,1fr);gap:14px;align-items:center;padding:14px 0;border-top:1px solid var(--line)}
+.item:first-child{border-top:0}
+.item .nm b{display:inline}.item .nm small{display:block;color:var(--muted);font-size:12.5px;margin-top:2px}
+.item.off{opacity:.55}
+.tg{position:relative;width:38px;height:22px;border-radius:99px;background:var(--panel3);flex:none;cursor:pointer;transition:background .15s}
+.tg::after{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#fff;transition:transform .15s;box-shadow:0 1px 3px rgba(0,0,0,.3)}
+.tg.on{background:var(--accent)}.tg.on::after{transform:translateX(16px)}
+select.sm{padding:6px 10px;font-size:13px;width:100%}
+.chipbtn{display:flex;gap:6px;flex-wrap:wrap;align-items:center;background:none;border:1px dashed transparent;border-radius:12px;padding:3px;cursor:pointer;text-align:left}
+.chipbtn:hover{border-color:var(--line);background:var(--panel2)}
+.sec-h{margin:30px 0 12px}
+@media(max-width:1000px){.item{grid-template-columns:44px 1fr}.item>*:nth-child(n+3){grid-column:2}}

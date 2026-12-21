@@ -90,6 +90,17 @@ Gepingt werden nur Backups (nicht Restore/Prüfung). Die URL enthält meist ein 
 Oberfläche zurückgegeben (nur der Hostname). Jeder Ping wird bis zu dreimal versucht; schlägt er fehl, erscheint eine
 Warnung im Backup-Log, das Backup selbst bleibt gültig.
 
+## Zeitpläne und Ziele je Quelle
+
+Auf der **Übersicht** hat jede Quelle (Unraid-Boot, VM-Definitionen, eigene Ordner), jeder **Docker-Container** und jede **VM** einen Schalter,
+einen **Zeitplan** und **Ziele**. Container und VMs erben beides von „Appdata“ bzw. den VM-Festplatten, solange sie nichts Eigenes haben.
+Zeitpläne legst du unter *Einstellungen → Zeitpläne* an („Standard“ plus beliebig viele eigene, z. B. stündlich für Home Assistant,
+wöchentlich für eine Windows-VM); „Nur manuell“ nimmt eine Quelle aus dem Zeitplan, „Jetzt sichern“ sichert trotzdem alles.
+
+- Zu einem Zeitpunkt fällige Zeitpläne laufen nacheinander; je Zeitplan und Ziel-Kombination entsteht ein eigener Lauf.
+- Die **Aufbewahrung** („letzte N Läufe“) gilt **je Zeitplan**: häufige Läufe verdrängen seltene nicht.
+- Ein abgeschalteter Container gibt seine Ordner nur frei, wenn kein anderer aktiver Container sie mitbenutzt.
+
 ## Datenbank-Dumps
 
 Eine Dateikopie einer laufenden Datenbank ist oft unbrauchbar. Deshalb werden **PostgreSQL-** und **MariaDB/MySQL-Container**
