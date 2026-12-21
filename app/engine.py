@@ -32,6 +32,7 @@ def env(name, default):
 
 
 BOOT = env("UB_BOOT", "/boot")
+EMHTTP = env("UB_EMHTTP", "/usr/local/emhttp/plugins")      # nur lesend; liefert die Plugin-Icons
 APPDATA = env("UB_APPDATA", "/mnt/user/appdata")
 SYSTEM = env("UB_SYSTEM", "/mnt/user/system")
 DOMAINS = env("UB_DOMAINS", "/mnt/user/domains")
@@ -424,13 +425,15 @@ def _plugin_icon(cfg, name):
             return m.group(1)
     except OSError:
         pass
-    for rel in (name + "/" + name + ".png", name + "/images/" + name + ".png", name + ".png"):
-        fp = os.path.join(pdir, rel)
+    cands = [os.path.join(EMHTTP, name, "images", name + ".png"), os.path.join(EMHTTP, name, name + ".png"),
+             os.path.join(EMHTTP, name, "images", name + ".svg")]
+    cands += [os.path.join(pdir, rel) for rel in (name + "/" + name + ".png", name + "/images/" + name + ".png", name + ".png")]
+    for fp in cands:
         try:
             if os.path.isfile(fp) and os.path.getsize(fp) < 80000:
                 import base64
                 with open(fp, "rb") as f:
-                    return "data:image/png;base64," + base64.b64encode(f.read()).decode()
+                    return ("data:image/svg+xml;base64," if fp.endswith(".svg") else "data:image/png;base64,") + base64.b64encode(f.read()).decode()
         except OSError:
             pass
     return ""

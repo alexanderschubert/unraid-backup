@@ -14,6 +14,7 @@ services:
     environment:
       UB_PASSWORD: ""              # optional: Passwort für die Oberfläche setzen (Benutzername egal)
     volumes:
+      - /usr/local/emhttp/plugins:/usr/local/emhttp/plugins:ro   # optional: Plugin-Icons
       - /boot:/boot                                  # Unraid-Stick (zum Sichern; für Restore rw nötig)
       - /mnt/user:/mnt/user                          # Shares: appdata, system, domains, Backup-Ziel
       - /mnt/user/appdata/unraid-backup:/config      # Einstellungen dieses Programms

@@ -643,17 +643,22 @@ const PAGES = {
     };
     const NTYPES = { ntfy: "ntfy", gotify: "Gotify", telegram: "Telegram", discord: "Discord", webhook: "Webhook (JSON)", smtp: "E-Mail (SMTP)" };
     const nBox = h("div", {});
+    (c.notify.targets || []).forEach((t) => { t.collapsed = true; });
     const drawNotify = () => {
       const n = c.notify;
       nBox.replaceChildren(
         sw("Bei Erfolg benachrichtigen", "Nach jedem erfolgreichen Backup oder Restore.", "on_success", n),
         sw("Bei Fehlern benachrichtigen", "Empfohlen. Sofort, wenn etwas schiefgeht.", "on_error", n),
         ...n.targets.map((t, ix) => h("div", { class: "card", style: "background:var(--panel2);margin-bottom:12px;box-shadow:none" },
-          h("div", { class: "row", style: "margin-bottom:12px" }, h("span", { class: "pill" }, NTYPES[t.type]),
-            h("input", { type: "text", value: t.name || "", placeholder: "Name (optional)", style: "max-width:220px", oninput: (e) => { t.name = e.target.value; } }),
+          h("div", { class: "row", style: t.collapsed ? "" : "margin-bottom:12px" },
+            h("button", { class: "btn sm", title: t.collapsed ? "Aufklappen" : "Einklappen", onclick: () => { t.collapsed = !t.collapsed; drawNotify(); } }, t.collapsed ? "▸" : "▾"),
+            h("span", { class: "pill" }, NTYPES[t.type]),
+            t.collapsed ? h("b", {}, t.name || NTYPES[t.type]) : null,
+            t.collapsed ? h("span", { class: "muted" }, t.url || t.topic || t.host || t.to || "") : null,
+            t.collapsed ? null : h("input", { type: "text", value: t.name || "", placeholder: "Name (optional)", style: "max-width:220px", oninput: (e) => { t.name = e.target.value; } }),
             h("span", { class: "spacer" }),
             h("button", { class: "btn sm danger", onclick: () => { n.targets.splice(ix, 1); drawNotify(); } }, "Entfernen")),
-          h("div", { class: "grid", style: "grid-template-columns:repeat(auto-fit,minmax(200px,1fr))" },
+          t.collapsed ? null : h("div", { class: "grid", style: "grid-template-columns:repeat(auto-fit,minmax(200px,1fr))" },
             NFIELDS[t.type].map(([k, label, kind]) => h("div", {}, h("label", { class: "f" }, label),
               kind === "security"
                 ? h("select", { onchange: (e) => { t[k] = e.target.value; } },
@@ -931,12 +936,12 @@ const PAGES = {
         c.items.push({ id: "custom" + (c.items.length + 1), label: "Eigener Ordner", path: "/mnt/user/", enabled: true, sparse: false, builtin: false, exclude: [] }); drawItems();
       } }, "+ Eigenen Ordner hinzufügen"));
     drawItems();
-    const snap = () => JSON.stringify(c);
+    const snap = () => JSON.stringify(c, (k, v) => (k === "collapsed" ? undefined : v));
     let saved = snap();
     S.dirty = () => snap() !== saved;
     const saveAll = guard(async () => {
       S.config = await api("PUT", "config", c);
-      c.notify = JSON.parse(JSON.stringify(S.config.notify));       // gespeicherter Stand (Geheimnisse nur als „gespeichert“)
+      c.notify = JSON.parse(JSON.stringify(S.config.notify)); c.notify.targets.forEach((t) => { t.collapsed = true; });       // gespeicherter Stand (Geheimnisse nur als „gespeichert“)
       saved = snap(); drawNotify();
       toast("Gespeichert"); S.status = await get("status");
     });

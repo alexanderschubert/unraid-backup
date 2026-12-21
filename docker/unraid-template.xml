@@ -13,6 +13,7 @@
   <Icon>https://raw.githubusercontent.com/selfhosters/unRAID-CA-templates/master/templates/img/backup.png</Icon>
   <Config Name="WebUI-Port" Target="8787" Default="8787" Mode="tcp" Description="" Type="Port" Display="always" Required="true">8787</Config>
   <Config Name="Unraid-Stick" Target="/boot" Default="/boot" Mode="rw" Description="Unraid-Stick" Type="Path" Display="always" Required="true">/boot</Config>
+  <Config Name="Plugin-Icons" Target="/usr/local/emhttp/plugins" Default="/usr/local/emhttp/plugins" Mode="ro" Description="Nur lesend: damit die Plugins in der Übersicht ihr Icon zeigen (optional)" Type="Path" Display="advanced" Required="false">/usr/local/emhttp/plugins</Config>
   <Config Name="Shares" Target="/mnt/user" Default="/mnt/user" Mode="rw" Description="Alle Shares (appdata, system, domains, Backup-Ziel)" Type="Path" Display="always" Required="true">/mnt/user</Config>
   <Config Name="Einstellungen" Target="/config" Default="/mnt/user/appdata/unraid-backup" Mode="rw" Description="" Type="Path" Display="always" Required="true">/mnt/user/appdata/unraid-backup</Config>
   <Config Name="Backup-Ziel" Target="/backups" Default="/mnt/user/backups" Mode="rw" Description="Standard-Ziel; in der GUI änderbar" Type="Path" Display="always" Required="true">/mnt/user/backups</Config>
