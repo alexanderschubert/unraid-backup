@@ -290,3 +290,5 @@ select.sm{padding:6px 10px;font-size:13px;width:100%}
 .chipbtn:hover{border-color:var(--line);background:var(--panel2)}
 .sec-h{margin:30px 0 12px}
 @media(max-width:1000px){.item{grid-template-columns:44px 1fr}.item>*:nth-child(n+3){grid-column:2}}
+
+.ava.sm{width:22px;height:22px;border-radius:7px;font-size:11px}

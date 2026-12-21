@@ -306,7 +306,8 @@ const PAGES = {
         stat("Zeitplan", st.schedule_enabled && st.next_run ? fmtDate(st.next_run) : "Aus", st.schedule_enabled ? "nächster Lauf" : "Automatische Backups sind deaktiviert", null, "gear")),
       pv ? sourcesView(pv, cfgNow, st) : null,
       h("div", { class: "card", style: "margin-top:18px" }, h("h2", {}, `Plugins (${inv.plugins.length})`),
-        h("div", { class: "chips" }, inv.plugins.map((n) => h("span", { class: "chip" }, n)), inv.plugins.length ? null : h("span", { class: "muted" }, "nichts gefunden"))));
+        h("div", { class: "chips" }, inv.plugins.map((n) => h("span", { class: "chip", style: "gap:8px;align-items:center" },
+          h("span", { class: "ava sm" }, (inv.plugin_icons || {})[n] ? h("img", { src: inv.plugin_icons[n], alt: "", loading: "lazy", referrerpolicy: "no-referrer", onerror: (e) => { e.target.remove(); } }) : null, n.slice(0, 1).toUpperCase()), n)), inv.plugins.length ? null : h("span", { class: "muted" }, "nichts gefunden"))));
   },
 
   async backup() {
