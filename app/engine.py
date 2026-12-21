@@ -480,7 +480,10 @@ def containers_catalog(appdata=None):
                 dirs.add(d)
             elif src.startswith("/mnt/"):
                 other.append(src)
-        res.append({"name": (c.get("Name") or "").lstrip("/"), "image": (c.get("Config") or {}).get("Image", ""),
+        icon = ((c.get("Config") or {}).get("Labels") or {}).get("net.unraid.docker.icon", "")
+        if not str(icon).startswith(("http://", "https://")):
+            icon = ""
+        res.append({"name": (c.get("Name") or "").lstrip("/"), "image": (c.get("Config") or {}).get("Image", ""), "icon": icon,
                     "state": (c.get("State") or {}).get("Status", ""), "dirs": sorted(dirs), "other": sorted(set(other))})
     return sorted(res, key=lambda x: x["name"].lower())
 

@@ -68,6 +68,8 @@ const ICONS = {
   auto: '<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor"/>',
   disk: '<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="15" r="1"/><path d="M12 15h6"/>',
   book: '<path d="M4 5a2 2 0 0 1 2-2h13v16H6a2 2 0 0 0-2 2z"/><path d="M4 21V5"/>',
+  out: '<path d="M9 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h4"/><path d="M16 8l4 4-4 4M20 12H9"/>',
+  chev: '<path d="M15 6l-6 6 6 6"/>',
   list: '<path d="M5 4h14v16H5z"/><path d="M9 9h6M9 13h6M9 17h3"/>',
 };
 const icon = (n) => h("span", { html: `<svg viewBox="0 0 24 24">${ICONS[n]}</svg>` }).firstChild;
@@ -80,12 +82,22 @@ function setTheme(t) {
   renderFoot();
 }
 if (getTheme() !== "auto") document.documentElement.dataset.theme = getTheme();
+const slim = () => { try { return localStorage.getItem("ub-slim") === "1"; } catch (e) { return false; } };
+function setSlim(v) {
+  try { localStorage.setItem("ub-slim", v ? "1" : "0"); } catch (e) { /* privater Modus */ }
+  document.querySelector(".shell").classList.toggle("slim", v); renderNav();
+}
+if (slim()) document.querySelector(".shell").classList.add("slim");
 function renderFoot() {
   const t = getTheme(), foot = $("#side-foot");
   if (!foot) return;
   foot.replaceChildren(
     h("div", { class: "mode" }, h("span", { class: "dot" }), S.status?.mode === "rescue" ? "Rescue-System (USB-Boot)" : "Docker-Modus"),
-    S.status?.auth ? h("button", { class: "btn sm", style: "width:100%;justify-content:center;margin-bottom:10px", onclick: async () => { await api("POST", "logout"); location.reload(); } }, "Abmelden") : null,
+    S.status?.auth ? h("button", { class: "btn sm", title: "Abmelden", style: "width:100%;justify-content:center;margin-bottom:10px;gap:8px", onclick: async () => {
+      try { await api("POST", "logout"); } catch (e) { /* trotzdem neu laden */ }
+      location.replace("/");
+    } }, icon("out"), h("span", {}, "Abmelden")) : null,
+    h("button", { class: "collapse", title: slim() ? "Seitenleiste ausklappen" : "Seitenleiste einklappen", onclick: () => setSlim(!slim()) }, icon("chev"), h("span", {}, "Einklappen")),
     h("div", { class: "theme", role: "group", "aria-label": "Erscheinungsbild" },
       [["auto", "auto", "Automatisch"], ["light", "sun", "Hell"], ["dark", "moon", "Dunkel"]].map(([v, ic, label]) =>
         h("button", { class: t === v ? "on" : "", title: label, "aria-label": label, onclick: () => setTheme(v) }, icon(ic)))));
@@ -109,14 +121,21 @@ function renderNav() {
   nav.replaceChildren();
   for (const [id, label, ic, only] of ROUTES) {
     if (only && S.status?.mode !== only) continue;
-    nav.append(h("a", { class: S.route === id ? "on" : "", onclick: () => go(id) }, icon(ic), h("span", {}, label)));
+    nav.append(h("a", { class: S.route === id ? "on" : "", title: label, onclick: () => go(id) }, icon(ic), h("span", {}, label)));
   }
   if (S.status) {
     $("#brand-host").textContent = S.status.hostname + (S.status.unraid_version ? " · Unraid " + S.status.unraid_version : "");
     renderFoot();
   }
 }
-function go(r) { S.route = r; location.hash = r; render(); }
+function leaveOk() {
+  if (S.route === "settings" && S.dirty && S.dirty()) {
+    if (!confirm("Es gibt ungespeicherte Änderungen in den Einstellungen. Trotzdem verlassen?")) return false;
+  }
+  S.dirty = null; return true;
+}
+function go(r) { if (!leaveOk()) return; S.route = r; location.hash = r; render(); }
+window.addEventListener("beforeunload", (e) => { if (S.route === "settings" && S.dirty && S.dirty()) { e.preventDefault(); e.returnValue = ""; } });
 const SETUP_SKIP = "ub-setup-skipped";
 const needsSetup = () => !!S.status && S.status.mode !== "rescue" && !S.status.backups && !S.status.emergency_key
   && !(() => { try { return localStorage.getItem(SETUP_SKIP); } catch (e) { return false; } })();
@@ -649,6 +668,7 @@ const PAGES = {
             drawNotify();
           } }, "+ Ziel hinzufügen"),
           h("span", { class: "spacer" }),
+          h("button", { class: "btn primary", onclick: () => saveAll() }, "Speichern"),
           n.targets.length ? h("button", { class: "btn", onclick: guard(async () => {
             const r = await api("POST", "notify/test", { targets: n.targets });
             r.results.forEach((x) => toast((x.name || "Ziel") + ": " + (x.error ? "Fehler – " + x.error : "gesendet ✔"), !!x.error));
@@ -910,9 +930,18 @@ const PAGES = {
         c.items.push({ id: "custom" + (c.items.length + 1), label: "Eigener Ordner", path: "/mnt/user/", enabled: true, sparse: false, builtin: false, exclude: [] }); drawItems();
       } }, "+ Eigenen Ordner hinzufügen"));
     drawItems();
+    const snap = () => JSON.stringify(c);
+    let saved = snap();
+    S.dirty = () => snap() !== saved;
+    const saveAll = guard(async () => {
+      S.config = await api("PUT", "config", c);
+      c.notify = JSON.parse(JSON.stringify(S.config.notify));       // gespeicherter Stand (Geheimnisse nur als „gespeichert“)
+      saved = snap(); drawNotify();
+      toast("Gespeichert"); S.status = await get("status");
+    });
     return h("div", {},
       h("div", { class: "head" }, h("div", {}, h("h1", {}, "Einstellungen")),
-        h("button", { class: "btn primary", onclick: guard(async () => { S.config = await api("PUT", "config", c); toast("Gespeichert"); S.status = await get("status"); }) }, "Speichern")),
+        h("button", { class: "btn primary", onclick: saveAll }, "Speichern")),
       h("div", { class: "card", style: "margin-bottom:16px" }, h("h2", {}, "Backup-Ziele"), tBox),
       h("div", { class: "grid g2" },
         h("div", { class: "card" }, h("h2", {}, "Ziel & Verhalten"),
@@ -1066,8 +1095,10 @@ function sourcesView(pv, cfg, st) {
     const state = r.state ? h("span", { class: "pill " + (r.state === "running" ? "ok" : ""), style: "margin-left:8px" }, r.state === "running" ? "läuft" : r.state === "exited" || r.state === "shut off" ? "aus" : r.state) : null;
     const tg = h("div", { class: "tg" + (r.enabled ? " on" : ""), title: locked ? "folgt der Quelle" : r.enabled ? "Ausschalten" : "Einschalten", onclick: locked ? null : toggleRow(r) });
     if (locked) tg.style.opacity = ".4";
+    const ava = r.kind === "container" || r.kind === "vm" ? h("span", { class: "ava" + (r.kind === "vm" ? " vm" : "") }, r.icon ? h("img", { src: r.icon, alt: "", loading: "lazy", referrerpolicy: "no-referrer",
+      onerror: (e) => { e.target.remove(); } }) : null, (r.label || "?").slice(0, 1).toUpperCase()) : null;
     return h("div", { class: "item" + (r.enabled ? "" : " off") }, tg,
-      h("div", { class: "nm" }, h("b", {}, r.label), state, h("small", {}, [r.sub, r.size != null && r.dirs ? fmtBytes(r.size) : "", r.no_data ? "keine eigenen Daten in appdata" : "", (r.other && r.other.length) ? "weitere Daten nicht enthalten: " + r.other.join(", ") : ""].filter(Boolean).join(" · "))),
+      h("div", { class: "nmw" }, ava, h("div", { class: "nm" }, h("b", {}, r.label), state, h("small", {}, [r.sub, r.size != null && r.dirs ? fmtBytes(r.size) : "", r.no_data ? "keine eigenen Daten in appdata" : "", (r.other && r.other.length) ? "weitere Daten nicht enthalten: " + r.other.join(", ") : ""].filter(Boolean).join(" · ")))),
       r.enabled ? schedSelect(r) : h("span", { class: "muted" }, "—"),
       r.enabled ? tChips(r) : h("span", { class: "muted" }, ""),
       h("span", {}));

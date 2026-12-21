@@ -78,6 +78,7 @@ assert b"const S" in call("GET", "/app.js", cookie=cookie)[2] and b"Anmelden" no
 assert call("GET", "/api/session", cookie=cookie)[2] and json.loads(call("GET", "/api/session", cookie=cookie)[2])["authed"] is True
 assert call("GET", "/api/status", cookie="ub_session=" + cookie.split("=")[1][:-3] + "abc")[0] == 401        # gefälschtes Cookie
 assert call("GET", "/api/status", hdr={"Authorization": "Basic " + base64.b64encode(b"u:test-passwort").decode()})[0] == 200   # Skripte
+assert call("GET", "/api/status", hdr={"Authorization": "Basic " + base64.b64encode(b"u:test-passwort").decode(), "Sec-Fetch-Mode": "navigate"})[0] == 401   # Browser: gemerktes Basic zählt nicht
 assert "Secure" in call("POST", "/api/login", {"password": "test-passwort"}, hdr={"X-Forwarded-Proto": "https"})[1]["Set-Cookie"]
 # Passwort aus der Umgebung ist in der Oberfläche nicht änderbar
 st, _, d = call("POST", "/api/auth/password", {"new": "ganz-neues-pw1"}, cookie=cookie); assert st == 400 and "UB_PASSWORD" in json.loads(d)["error"]
