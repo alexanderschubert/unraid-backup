@@ -296,3 +296,26 @@ select.sm{padding:6px 10px;font-size:13px;width:100%}
 @media(max-width:1000px){.item{grid-template-columns:44px 1fr}.item>*:nth-child(n+3){grid-column:2}}
 
 .ava.sm{width:22px;height:22px;border-radius:7px;font-size:11px}
+
+/* ---------- Wiederherstellen-Assistent ---------- */
+.rsteps{display:flex;gap:8px;margin:0 0 18px;flex-wrap:wrap}
+.rstep{display:flex;align-items:center;gap:10px;padding:8px 16px 8px 8px;border-radius:99px;border:1px solid var(--line);background:var(--panel);color:var(--muted);font:inherit;font-weight:600;cursor:pointer}
+.rstep:disabled{cursor:default;opacity:.7}
+.rstep i{width:26px;height:26px;border-radius:50%;display:grid;place-items:center;font-style:normal;font-size:13px;background:var(--panel3)}
+.rstep.on{color:var(--accent);border-color:var(--accent);background:var(--accent-soft)}.rstep.on i{background:var(--accent);color:#fff}
+.rstep.done i{background:color-mix(in srgb,var(--ok) 25%,transparent);color:var(--ok)}
+.rbody h2{margin-top:0}
+.rgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px}
+.rcard{display:flex;flex-direction:column;gap:6px;align-items:flex-start;text-align:left;padding:18px;border-radius:16px;border:1px solid var(--line);background:var(--panel2);color:inherit;font:inherit;cursor:pointer;transition:border-color .15s,transform .15s}
+.rcard:hover{border-color:var(--accent);transform:translateY(-2px)}.rcard.on{border-color:var(--accent)}
+.rcard .ri{width:38px;height:38px;border-radius:12px;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent);margin-bottom:4px}
+.rcard .ri svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.ver{display:grid;grid-template-columns:minmax(220px,1.4fr) 1fr 90px;gap:14px;align-items:center;padding:14px 4px;border-top:1px solid var(--line);cursor:pointer}
+.ver:first-child{border-top:0}.ver:hover{background:var(--panel2)}
+.crumbs{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:14px 0 8px;font-family:ui-monospace,monospace;font-size:13px;color:var(--muted)}
+.crumbs a{cursor:pointer;color:var(--accent)}
+.tree{padding:4px 0;max-height:420px;overflow:auto}
+.trow{display:flex;gap:12px;align-items:center;padding:7px 14px}.trow:hover{background:var(--panel2)}
+.trow .tn{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.trow .tn.dir{cursor:pointer;font-weight:600}
+.sumgrid{display:grid;grid-template-columns:110px 1fr;gap:8px 14px}
+@media(max-width:700px){.ver{grid-template-columns:1fr}}

@@ -308,11 +308,13 @@ class Repo:
                     break
         return res
 
-    def restore(self, job, snapshot, target, subpath=None, include=(), on_progress=None):
+    def restore(self, job, snapshot, target, subpath=None, include=(), on_progress=None, overwrite=None):
         """Stellt einen Snapshot (oder `snapshot:subpath`) nach `target` wieder her."""
         _check_id(snapshot)
         spec = snapshot + (":" + subpath if subpath else "")
         a = ["restore", "--json", spec, "--target", target]
+        if overwrite in ("if-changed", "if-newer", "never"):       # "always" ist der Standard (und älteren restic-Versionen unbekannt)
+            a += ["--overwrite", overwrite]
         for i in include:
             a += ["--include", i]
         p = self._popen(job, *a)

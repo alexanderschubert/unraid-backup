@@ -418,6 +418,30 @@ def run_backup(job, cfg, item_ids, selection=None, target_ids=None, plan="manual
 # --------------------------------------------------------------------------
 # Wiederherstellen, prüfen
 # --------------------------------------------------------------------------
+CONFLICT_MODES = ("rename", "overwrite", "changed", "skip")
+OVERWRITE = {"rename": "always", "overwrite": "always", "changed": "if-changed", "skip": "never"}
+
+
+def _glob_escape(p):
+    return re.sub(r"([*?\[\\])", r"\\\1", p)
+
+
+def browse(cfg, name, item_id, sub=""):
+    """Direkte Kinder eines Ordners im Backup eines Elements -> [{name,type,size}], Ordner zuerst."""
+    sub = (sub or "").strip("/")
+    if ".." in sub.split("/") or "\0" in sub:
+        raise ValueError("Ungültiger Pfad")
+    t, repo, ts, snaps, meta = _run(cfg, name)
+    manifest = json.loads(repo.dump(meta["id"], META_DIR + "/manifest.json"))
+    it = next((i for i in manifest["items"] if i["id"] == item_id), None)
+    if not it or not it.get("snapshot_id"):
+        raise ValueError("Element nicht im Backup")
+    base = it["source"].rstrip("/")
+    ents = repo.ls(it["snapshot_id"], (base + "/" + sub) if sub else (base or "/"))
+    ents.sort(key=lambda e: (e["type"] != "dir", e["name"].lower()))
+    return {"item": item_id, "source": it["source"], "path": sub, "entries": ents}
+
+
 def run_restore(job, cfg, name, selections):
     t, repo, ts, snaps, meta = _run(cfg, name)
     manifest = json.loads(repo.dump(meta["id"], META_DIR + "/manifest.json"))
@@ -443,25 +467,31 @@ def run_restore(job, cfg, name, selections):
         job.say("Stelle %s nach %s wieder her%s" % (it["id"], target, " (nur %s)" % ", ".join(only) if only else ""))
         os.makedirs(target, exist_ok=True)
         flash = it["id"] == "flash"
-        if only and not flash and sel.get("rename_existing", True):
+        mode = sel.get("conflict") or ("rename" if sel.get("rename_existing", True) else "overwrite")
+        if mode not in CONFLICT_MODES:
+            raise RuntimeError("Unbekannte Konfliktbehandlung: %s" % mode)
+        sid = it.get("snapshot_id")
+        if not sid:
+            raise RuntimeError("Snapshot für %s fehlt im Manifest" % it["id"])
+        if mode == "rename" and not flash:
+            names = only
+            if not names:                                   # alles: die obersten Einträge des Backups
+                names = [e["name"] for e in repo.ls(sid, it["source"].rstrip("/") or "/")]
             stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-            for m in only:
+            for m in names:
                 cur = os.path.join(target, m)
-                if os.path.isdir(cur) and not os.path.islink(cur):
+                if os.path.lexists(cur) and not (os.path.islink(cur) and os.path.isdir(cur)):
                     keep = "%s.pre-restore-%s" % (cur, stamp)
                     os.rename(cur, keep)
-                    job.say("Vorhandenes %s gesichert als %s" % (os.path.basename(cur), os.path.basename(keep)))
+                    job.say("Vorhandenes %s gesichert als %s" % (m, os.path.basename(keep)))
         if flash:
             cfgdir = os.path.join(target, "config")
             if os.path.isdir(cfgdir) and os.listdir(cfgdir):
                 bak = cfgdir + ".pre-restore-" + datetime.datetime.now().strftime("%H%M%S")
                 job.say("Bestehende config wird gesichert nach %s" % bak)
                 shutil.copytree(cfgdir, bak)
-        sid = it.get("snapshot_id")
-        if not sid:
-            raise RuntimeError("Snapshot für %s fehlt im Manifest" % it["id"])
         repo.restore(job, sid, target, subpath=it["source"].rstrip("/") or "/",
-                     include=["/" + m for m in only],
+                     include=["/" + _glob_escape(m) for m in only], overwrite=OVERWRITE[mode],
                      on_progress=lambda d, tt, b=base: job.report(b + d, grand))
         base += it.get("bytes_raw", 0)
         job.say("  fertig: %s" % it["id"])

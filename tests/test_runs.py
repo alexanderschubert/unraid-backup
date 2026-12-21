@@ -72,6 +72,34 @@ assert [d for d in os.listdir(newapp) if d.startswith("plex.pre-restore-")]
 full = os.path.join(root, "full")
 j = run(lambda j: runs.run_restore(j, cfg, name, [{"id": "appdata", "target": full, "only": []}])); assert j.state == "done", j.error
 assert os.path.exists(full + "/nextcloud/cfg.php")
+# Dateiansicht
+b0 = runs.browse(cfg, name, "appdata", "")
+assert [e["name"] for e in b0["entries"]][:1] == ["nextcloud"] or {e["name"] for e in b0["entries"]} >= {"plex", "nextcloud"}, b0
+assert all(e["type"] == "dir" for e in b0["entries"])
+b1 = runs.browse(cfg, name, "appdata", "plex")
+assert {e["name"]: e["type"] for e in b1["entries"]}.get("db.txt") == "file"
+for bad in ("../x", "plex/../.."):
+    try: runs.browse(cfg, name, "appdata", bad); raise SystemExit("Pfad mit .. akzeptiert")
+    except ValueError: pass
+try: runs.browse(cfg, name, "gibtsnicht", ""); raise SystemExit("unbekanntes Element")
+except ValueError: pass
+# einzelne Datei, Konfliktbehandlung
+one = os.path.join(root, "one"); w(one + "/plex/db.txt", "ALT"); w(one + "/plex/andere.txt", "bleibt")
+_v = subprocess.run([R.binary(), "version"], capture_output=True, text=True).stdout.split()
+NEW_RESTIC = tuple(int(x) for x in _v[1].split(".")[:2]) >= (0, 17)           # --overwrite gibt es erst ab 0.17 (das Image bringt 0.20)
+if NEW_RESTIC:
+    j = run(lambda j: runs.run_restore(j, cfg, name, [{"id": "appdata", "target": one, "only": ["./plex/db.txt"], "conflict": "skip"}])); assert j.state == "done", j.error
+    assert open(one + "/plex/db.txt").read() == "ALT"                               # übersprungen
+j = run(lambda j: runs.run_restore(j, cfg, name, [{"id": "appdata", "target": one, "only": ["./plex/db.txt"], "conflict": "overwrite"}])); assert j.state == "done", j.error
+assert open(one + "/plex/db.txt").read() == "PLEX" * 1000 and open(one + "/plex/andere.txt").read() == "bleibt"
+w(one + "/plex/db.txt", "ALT2")
+j = run(lambda j: runs.run_restore(j, cfg, name, [{"id": "appdata", "target": one, "only": ["./plex/db.txt"]}])); assert j.state == "done", j.error   # Standard: umbenennen
+assert open(one + "/plex/db.txt").read() == "PLEX" * 1000 and [f for f in os.listdir(one + "/plex") if f.startswith("db.txt.pre-restore-")]
+# alles + umbenennen: oberste Einträge werden beiseite gelegt
+w(one + "/nextcloud/cfg.php", "ALT")
+j = run(lambda j: runs.run_restore(j, cfg, name, [{"id": "appdata", "target": one, "only": []}])); assert j.state == "done", j.error
+assert open(one + "/nextcloud/cfg.php").read() == "NC" and [d for d in os.listdir(one) if d.startswith("nextcloud.pre-restore-")]
+j = run(lambda j: runs.run_restore(j, cfg, name, [{"id": "appdata", "target": one, "only": [], "conflict": "quatsch"}])); assert j.state == "error"
 # Fehler: relativer Pfad, unbekanntes Element, Pfad mit ..
 for s_ in ([{"id": "flash", "target": "relativ"}], [{"id": "gibtsnicht", "target": "/x"}], [{"id": "appdata", "target": full, "only": ["../x"]}]):
     j = run(lambda j: runs.run_restore(j, cfg, name, s_)); assert j.state == "error", s_
