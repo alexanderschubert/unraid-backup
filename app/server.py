@@ -859,6 +859,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "backup" and method == "GET":
             n = q["name"][0]
             return self._send(200, runs.load_manifest(cfg, n) if n.startswith("@") else engine.load_manifest(cfg, n))
+        if path == "backup/ls" and method == "GET":
+            n = q["name"][0]
+            if not n.startswith("@"):
+                raise ValueError("Dateiansicht gibt es nur für neue Backups")
+            return self._send(200, runs.browse(cfg, n, q["item"][0], (q.get("path") or [""])[0]))
         if path == "backup" and method == "DELETE":
             if JOBS.busy():
                 raise engine.Busy()

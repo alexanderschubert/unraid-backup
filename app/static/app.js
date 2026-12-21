@@ -5,6 +5,8 @@ const $ = (s, r = document) => r.querySelector(s);
 // replaceChildren kennt weder Listen noch null – hier einmal für die ganze Oberfläche behoben
 const _replaceChildren = Element.prototype.replaceChildren;
 Element.prototype.replaceChildren = function (...kids) { return _replaceChildren.apply(this, kids.flat(Infinity).filter((k) => k != null && k !== false)); };
+const _append = Element.prototype.append;
+Element.prototype.append = function (...kids) { return _append.apply(this, kids.flat(Infinity).filter((k) => k != null && k !== false)); };
 const h = (tag, props, ...kids) => {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(props || {})) {
@@ -103,6 +105,7 @@ function renderFoot() {
         h("button", { class: t === v ? "on" : "", title: label, "aria-label": label, onclick: () => setTheme(v) }, icon(ic)))));
 }
 
+const RW = { step: 0, item: null, run: null, mode: "all", picks: new Set(), dir: "", dest: "orig", target: "", conflict: "rename", legacy: false, showAll: false, tsel: "", m: null, mName: null };
 const S = { status: null, config: null, route: "dashboard", job: null, logNext: 0, logLines: [], jobOpen: false, dismissed: null, sel: null };
 
 const ROUTES = [
@@ -506,7 +509,165 @@ const PAGES = {
         "Tipp: Mit „Container vor Backup stoppen“ (Einstellungen) werden Container konsistent gesichert und danach wieder gestartet."));
   },
 
+  /* ---- Wiederherstellen: Assistent in vier Schritten (was, welche Version, welche Dateien, wohin) ---- */
   async restore() {
+    if (RW.legacy) return PAGES.restoreLegacy();
+    if (!RW.item && RW.step) RW.step = 0;
+    const [all, items, cfg] = await Promise.all([get("backups"), get("items"), get("config")]);
+    const rs = all.filter((b) => b.engine === "restic");
+    const legacy = all.filter((b) => b.engine !== "restic");
+    const lab = new Map(items.map((i) => [i.id, i]));
+    const nameOf = (id) => id === "__db" ? "Datenbank-Dumps" : (lab.get(id) || {}).label || id;
+    const isDb = RW.item === "__db";
+    const STEPS = isDb ? ["Was", "Version", "Dump"] : ["Was", "Version", "Dateien", "Wohin"];
+    const go = (n) => { RW.step = n; render(); };
+    const head = h("div", { class: "head" }, h("div", {}, h("h1", {}, "Wiederherstellen"), h("p", {}, "In vier Schritten: was, welche Version, welche Dateien, wohin.")));
+    const stepper = h("div", { class: "rsteps" }, STEPS.map((t, i) => h("button", {
+      class: "rstep" + (i === RW.step ? " on" : i < RW.step ? " done" : ""), disabled: i > RW.step,
+      onclick: () => go(i) }, h("i", {}, i < RW.step ? "✓" : String(i + 1)), h("span", {}, t))));
+    const crumb = () => h("div", { class: "rsum" },
+      RW.item ? h("span", { class: "chip" }, nameOf(RW.item)) : null,
+      RW.run ? h("span", { class: "chip" }, fmtDate((rs.find((b) => b.name === RW.run) || {}).created)) : null);
+    if (!rs.length) {
+      return h("div", {}, head, legacy.length
+        ? h("div", { class: "card" }, h("p", {}, `Es gibt nur ${legacy.length} Backup(s) im alten Format.`), h("button", { class: "btn primary", onclick: () => { RW.legacy = true; render(); } }, "Alte Backups öffnen"))
+        : h("div", { class: "card" }, h("div", { class: "empty" }, "In den Zielen wurden keine Backups gefunden.", h("br"),
+            "Lege unter „Einstellungen“ ein Backup-Ziel an – auch ein Ziel, auf dem schon Backups liegen.")));
+    }
+    const body = h("div", {});
+    const put = (...k) => body.append(...k.flat(2).filter((x) => x != null && x !== false));
+
+    /* Schritt 1: Was */
+    if (RW.step === 0) {
+      const ids = new Map();
+      for (const b of rs) for (const i of b.items) { const e = ids.get(i.id) || { n: 0, last: "" }; e.n++; if (b.created > e.last) e.last = b.created; ids.set(i.id, e); }
+      const order = ["flash", "appdata", "domains", "libvirt"];
+      const keys = [...ids.keys()].sort((a, b) => (order.indexOf(a) + 99) % 99 - (order.indexOf(b) + 99) % 99 || a.localeCompare(b));
+      const tile = (id, title, sub, meta, ic) => h("button", { class: "rcard" + (RW.item === id ? " on" : ""), onclick: () => {
+        if (RW.item !== id) Object.assign(RW, { item: id, run: null, picks: new Set(), dir: "", mode: id === "flash" ? "config" : "all", dest: "orig", target: "", m: null });
+        go(1); } }, h("span", { class: "ri" }, icon(ic)), h("b", {}, title), h("span", { class: "muted" }, sub), h("span", { class: "muted", style: "font-size:12.5px" }, meta));
+      put(h("h2", {}, "Was möchtest du zurückholen?"),
+        h("div", { class: "rgrid" },
+          keys.map((id) => tile(id, nameOf(id), (lab.get(id) || {}).hint || "", `${ids.get(id).n} Version${ids.get(id).n === 1 ? "" : "en"} · zuletzt ${fmtAgo(ids.get(id).last)}`, id === "flash" ? "shield" : id === "domains" || id === "libvirt" ? "stack" : "save")),
+          cfg.db_dumps && cfg.db_dumps.enabled ? tile("__db", "Datenbank-Dumps", "PostgreSQL, MariaDB, SQLite – einzeln einspielen", "aus jedem Backup mit Dumps", "disk") : null),
+        legacy.length ? h("p", { class: "muted", style: "margin-top:18px" }, `${legacy.length} Backup(s) im alten Format: `, h("a", { href: "#", onclick: (e) => { e.preventDefault(); RW.legacy = true; render(); } }, "öffnen")) : null);
+    }
+
+    /* Schritt 2: Version */
+    if (RW.step === 1) {
+      const targets = [...new Set(rs.map((b) => b.target_name))];
+      const mine = rs.filter((b) => (isDb || b.items.some((i) => i.id === RW.item)) && (!RW.tsel || b.target_name === RW.tsel));
+      const shown = RW.showAll ? mine : mine.slice(0, 20);
+      put(h("div", { class: "row", style: "margin-bottom:10px" }, h("h2", { style: "margin:0" }, "Welche Version?"), h("span", { class: "spacer" }),
+        targets.length > 1 ? h("select", { class: "sm", onchange: (e) => { RW.tsel = e.target.value; render(); } },
+          h("option", { value: "" }, "Alle Ziele"), targets.map((t) => h("option", { value: t, selected: RW.tsel === t }, t))) : null),
+        mine.length ? h("div", { class: "card list" }, shown.map((b, ix) => h("div", { class: "ver", onclick: () => { RW.run = b.name; RW.m = null; RW.picks = new Set(); RW.dir = ""; go(2); } },
+          h("div", {}, h("b", {}, fmtDate(b.created)), ix === 0 && !RW.tsel ? h("span", { class: "pill ok", style: "margin-left:8px" }, "neueste") : null,
+            h("div", { class: "muted" }, `${fmtAgo(b.created)} · ${b.host} · Unraid ${b.unraid_version || "?"}`)),
+          h("div", { class: "chips" }, h("span", { class: "chip" }, b.target_name), b.plan && b.plan !== "manual" ? h("span", { class: "chip" }, "Plan: " + b.plan) : b.plan === "manual" ? h("span", { class: "chip" }, "manuell") : null),
+          h("div", { class: "muted", style: "text-align:right" }, b.size ? fmtBytes(b.size) : ""))))
+          : h("div", { class: "card muted" }, "Keine Version gefunden."),
+        mine.length > shown.length ? h("button", { class: "btn", style: "margin-top:10px", onclick: () => { RW.showAll = true; render(); } }, `Alle ${mine.length} anzeigen`) : null,
+        h("div", { class: "row", style: "margin-top:16px" }, h("button", { class: "btn", onclick: () => go(0) }, "Zurück")));
+    }
+
+    /* Schritt 3: Dateien (bzw. Datenbank-Dump) */
+    if (RW.step === 2) {
+      if (!RW.m || RW.mName !== RW.run) { RW.m = await get("backup?name=" + encodeURIComponent(RW.run)); RW.mName = RW.run; }
+      const m = RW.m;
+      if (isDb) {
+        const dbs = m.databases || [];
+        put(h("h2", {}, "Welcher Dump soll eingespielt werden?"), dbs.length ? h("div", { class: "card list" }, dbs.map((d) => {
+          const nm = d.container || (d.source || "").split("/").pop();
+          return h("div", { class: "ver", style: "cursor:default" }, h("div", {}, h("b", {}, nm), h("span", { class: "pill", style: "margin-left:8px" }, d.kind),
+            h("div", { class: "muted" }, d.ok ? fmtBytes(d.bytes_stored) + " gespeichert" : "Dump fehlgeschlagen: " + (d.error || "unbekannt"))),
+            h("span", {}), h("div", { style: "text-align:right" }, d.ok ? h("button", { class: "btn sm primary", onclick: () => confirmRestoreDb(RW.run, d) }, "Einspielen…") : null));
+        })) : h("div", { class: "card muted" }, "Dieses Backup enthält keine Datenbank-Dumps."),
+          h("p", { class: "muted", style: "font-size:12.5px" }, "SQL-Dumps werden in den laufenden Container eingespielt (am besten in eine frische, leere Datenbank). SQLite-Dateien ersetzen das Original, das als .pre-restore-… erhalten bleibt."),
+          h("div", { class: "row" }, h("button", { class: "btn", onclick: () => go(1) }, "Zurück")));
+      } else {
+        const it = m.items.find((i) => i.id === RW.item);
+        if (!it) { put(h("div", { class: "notice bad" }, "Dieses Element ist in der gewählten Version nicht enthalten."), h("button", { class: "btn", onclick: () => go(1) }, "Andere Version wählen")); }
+        else {
+          const modes = RW.item === "flash"
+            ? [["config", "Nur Konfiguration (config, extra)", "Empfohlen für einen frischen Stick: Lizenz, Array, Shares, Plugins."],
+               ["syslinux", "Konfiguration + Boot-Optionen", "Zusätzlich syslinux."], ["all", "Alles im Backup", ""]]
+            : [["all", "Alles wiederherstellen", `${fmtBytes(it.bytes_raw || 0)} insgesamt`]];
+          modes.push(["some", "Bestimmte Dateien und Ordner auswählen", "Blättere durch das Backup und hake an, was zurück soll."]);
+          const radios = modes.map(([v, t, sub]) => h("label", { class: "switch", style: "margin-bottom:8px" },
+            h("input", { type: "radio", name: "rmode", checked: RW.mode === v, onchange: () => { RW.mode = v; render(); } }), h("div", {}, t, sub ? h("small", {}, sub) : null)));
+          const area = h("div", {});
+          if (RW.mode === "some") {
+            let r;
+            try { r = await get(`backup/ls?name=${encodeURIComponent(RW.run)}&item=${encodeURIComponent(RW.item)}&path=${encodeURIComponent(RW.dir)}`); }
+            catch (e) { r = { entries: [], error: e.message }; }
+            const parts = RW.dir ? RW.dir.split("/") : [];
+            const covered = (p) => { for (const x of RW.picks) if (p === x || p.startsWith(x + "/")) return true; return false; };
+            const crumbs = h("div", { class: "crumbs" }, h("a", { onclick: () => { RW.dir = ""; render(); } }, it.source),
+              ...parts.flatMap((p, ix) => [h("span", {}, "/"), h("a", { onclick: () => { RW.dir = parts.slice(0, ix + 1).join("/"); render(); } }, p)]));
+            area.append(...[crumbs, r.error ? h("div", { class: "notice bad" }, r.error) : null,
+              h("div", { class: "card tree" }, r.entries.length ? r.entries.map((e) => {
+                const rel = (RW.dir ? RW.dir + "/" : "") + e.name, isDir = e.type === "dir", inh = [...RW.picks].some((x) => rel.startsWith(x + "/"));
+                return h("div", { class: "trow" },
+                  h("input", { type: "checkbox", checked: covered(rel), disabled: inh, title: inh ? "Über den Ordner darüber ausgewählt" : "", onchange: (ev) => { ev.target.checked ? RW.picks.add(rel) : RW.picks.delete(rel); render(); } }),
+                  h("span", { class: "tn" + (isDir ? " dir" : ""), onclick: isDir ? () => { RW.dir = rel; render(); } : null }, (isDir ? "📁 " : "📄 ") + e.name),
+                  h("span", { class: "muted" }, isDir ? "" : fmtBytes(e.size)));
+              }) : h("div", { class: "muted", style: "padding:12px" }, "Leer.")),
+              RW.picks.size ? h("div", { class: "chips", style: "margin-top:10px" }, [...RW.picks].map((p) => h("span", { class: "chip" }, p, h("a", { style: "margin-left:8px;cursor:pointer", title: "Entfernen", onclick: () => { RW.picks.delete(p); render(); } }, "×")))) : h("p", { class: "muted" }, "Noch nichts ausgewählt.")].filter((x) => x != null));
+          }
+          const ok = RW.mode !== "some" || RW.picks.size > 0;
+          put(h("h2", {}, `Was von „${nameOf(RW.item)}“?`), radios, area,
+            h("div", { class: "row", style: "margin-top:16px" }, h("button", { class: "btn", onclick: () => go(1) }, "Zurück"), h("span", { class: "spacer" }),
+              h("button", { class: "btn primary", disabled: !ok, onclick: () => { if (!RW.target) RW.target = ""; go(3); } }, "Weiter")));
+        }
+      }
+    }
+
+    /* Schritt 4: Wohin */
+    if (RW.step === 3 && !isDb) {
+      if (!RW.m || RW.mName !== RW.run) { RW.m = await get("backup?name=" + encodeURIComponent(RW.run)); RW.mName = RW.run; }
+      const it = RW.m.items.find((i) => i.id === RW.item);
+      const FLASH = { config: ["./config", "./extra"], syslinux: ["./config", "./extra", "./syslinux"], all: [] };
+      const only = RW.item === "flash" && RW.mode !== "some" ? FLASH[RW.mode] : RW.mode === "some" ? [...RW.picks].map((p) => "./" + p) : [];
+      const curTarget = () => RW.dest === "orig" ? it.source : RW.target.trim();
+      const tcode = h("code", {}, curTarget() || "–");
+      const CONF = [["rename", "Vorhandenes umbenennen (empfohlen)", "Was schon da ist, bekommt den Zusatz .pre-restore-…; nichts geht verloren."],
+        ["overwrite", "Vorhandenes überschreiben", "Dateien mit gleichem Namen werden ersetzt."],
+        ["changed", "Nur Geänderte ersetzen", "Unveränderte Dateien bleiben unberührt (schnell)."],
+        ["skip", "Vorhandenes nicht anfassen", "Nur fehlende Dateien werden zurückgeholt."]];
+      const run = (b) => (rs.find((x) => x.name === RW.run) || {})[b];
+      const what = RW.mode === "some" ? `${RW.picks.size} ausgewählte Datei(en)/Ordner` : RW.item === "flash" ? ({ config: "Konfiguration", syslinux: "Konfiguration + Boot-Optionen", all: "alles" })[RW.mode] : "alles";
+      const warn = RW.item === "appdata" && RW.dest === "orig" ? "Stoppe die betroffenen Docker-Container vor dem Einspielen, sonst überschreiben sie die Daten wieder."
+        : RW.item === "domains" && RW.dest === "orig" ? "Fahre die betroffenen VMs vor dem Einspielen herunter." : null;
+      put(h("h2", {}, "Wohin soll es?"),
+        h("label", { class: "switch", style: "margin-bottom:8px" }, h("input", { type: "radio", name: "rdest", checked: RW.dest === "orig", onchange: () => { RW.dest = "orig"; render(); } }),
+          h("div", {}, "An den ursprünglichen Ort", h("small", {}, h("code", {}, it.source)))),
+        h("label", { class: "switch", style: "margin-bottom:8px" }, h("input", { type: "radio", name: "rdest", checked: RW.dest === "alt", onchange: () => { RW.dest = "alt"; render(); } }),
+          h("div", {}, "In einen anderen Ordner (als Kopie)", h("small", {}, "Zum Nachschauen oder wenn das Original unangetastet bleiben soll."))),
+        RW.dest === "alt" ? h("div", { class: "row", style: "flex-wrap:nowrap;margin:0 0 14px 34px" },
+          h("input", { type: "text", class: "mono", placeholder: "/mnt/user/wiederhergestellt", value: RW.target, oninput: (e) => { RW.target = e.target.value; chk(); } }),
+          h("button", { class: "btn", onclick: (e) => pickFolder(RW.target || "/mnt/user", (v) => { RW.target = v; e.target.previousSibling.value = v; chk(); }) }, "…")) : null,
+        h("h3", { style: "margin-top:18px" }, "Wenn es die Datei oder den Ordner dort schon gibt"),
+        CONF.map(([v, t, sub]) => h("label", { class: "switch", style: "margin-bottom:8px" }, h("input", { type: "radio", name: "rconf", checked: RW.conflict === v, onchange: () => { RW.conflict = v; render(); } }), h("div", {}, t, h("small", {}, sub)))),
+        warn ? h("div", { class: "notice warn" }, warn) : null,
+        h("div", { class: "card", style: "margin-top:16px;background:var(--panel2);box-shadow:none" }, h("h3", { style: "margin-top:0" }, "Zusammenfassung"),
+          h("div", { class: "sumgrid" }, h("span", { class: "muted" }, "Was"), h("span", {}, nameOf(RW.item) + " – " + what),
+            h("span", { class: "muted" }, "Version"), h("span", {}, fmtDate(run("created")) + " · " + (run("target_name") || "")),
+            h("span", { class: "muted" }, "Ziel"), tcode,
+            h("span", { class: "muted" }, "Konflikte"), h("span", {}, CONF.find((c) => c[0] === RW.conflict)[1]))));
+      const go2 = h("button", { class: "btn primary", onclick: () => {
+        const target = curTarget();
+        if (!target.startsWith("/")) return toast("Bitte einen absoluten Zielpfad angeben (beginnt mit /)", true);
+        confirmRestore(RW.run, [{ id: RW.item, target, only, conflict: RW.conflict }], false);
+      } }, icon("restore"), "Wiederherstellen…");
+      const chk = () => { go2.disabled = !(RW.dest === "orig" || RW.target.trim().startsWith("/")); tcode.textContent = curTarget() || "–"; };
+      chk();
+      put(h("div", { class: "row", style: "margin-top:16px" }, h("button", { class: "btn", onclick: () => go(2) }, "Zurück"), h("span", { class: "spacer" }), go2));
+    }
+    return h("div", {}, head, stepper, h("div", { class: "card rbody" }, body));
+  },
+
+  async restoreLegacy() {
     const backups = await get("backups");
     const detail = h("div", {});
     const list = h("div", { class: "card" });
@@ -593,7 +754,7 @@ const PAGES = {
     });
     draw();
     if (S.sel && backups.some((b) => b.name === S.sel)) showDetail(S.sel);
-    return h("div", {}, h("div", { class: "head" }, h("div", {}, h("h1", {}, "Wiederherstellen"), h("p", {}, "Backup auswählen und Elemente zurückspielen."))), list, detail);
+    return h("div", {}, h("div", { class: "head" }, h("div", {}, h("h1", {}, "Wiederherstellen"), h("p", {}, "Backups im alten Format (tar/age).")), h("button", { class: "btn", onclick: () => { RW.legacy = false; render(); } }, "← Zum Assistenten")), list, detail);
   },
 
   async settings() {
@@ -1367,7 +1528,7 @@ function confirmRestore(name, sel, encrypted) {
     const upd = () => { go.disabled = typed.trim() !== "WIEDERHERSTELLEN" || (encrypted && !key.includes("AGE-SECRET-KEY-")); };
     const keyArea = h("textarea", { rows: 3, placeholder: "AGE-SECRET-KEY-1…", class: "mono", oninput: (e) => { key = e.target.value; upd(); } });
     box.append(h("h2", {}, "Wiederherstellung bestätigen"),
-      h("div", { class: "notice warn" }, "Vorhandene Dateien im Ziel werden überschrieben. Bei Container-Daten sollten die betroffenen Container vorher gestoppt sein."),
+      h("div", { class: "notice warn" }, ({ rename: "Vorhandene Einträge gleichen Namens werden vorher umbenannt (.pre-restore-…).", overwrite: "Vorhandene Dateien im Ziel werden überschrieben.", changed: "Nur geänderte Dateien im Ziel werden ersetzt.", skip: "Vorhandene Dateien im Ziel bleiben unberührt." })[(sel[0] || {}).conflict] || "Vorhandene Dateien im Ziel werden überschrieben.", " Bei Container-Daten sollten die betroffenen Container vorher gestoppt sein."),
       h("table", {}, h("tbody", {}, sel.map((s) => h("tr", {}, h("td", {}, h("b", {}, s.id)), h("td", {}, h("code", {}, s.target)),
         h("td", {}, s.only.length ? "nur " + s.only.join(", ") : "alles"))))),
       encrypted ? h("div", { class: "field", style: "margin-top:16px" }, h("label", { class: "f" }, "🔒 Privater Schlüssel (dieses Backup ist verschlüsselt)"), keyArea,
