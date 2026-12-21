@@ -95,6 +95,8 @@ def default_config():
         "targets": [], "targets_set": False,
         # Abgewählte Unterordner je Quelle (z. B. {"appdata": ["jellyfin-cache"]}); neue Ordner/Container sind automatisch dabei
         "exclude_dirs": {},
+        # Zeitpläne und Ziele je Quelle/Container/VM (siehe plans.py)
+        "schedules": [], "plans": {}, "sources_off": [],
         "destination": env("UB_DEST", "/backups"),
         # Netzwerk-Freigabe als Ziel (ersetzt "destination", wenn enabled)
         "share": {"enabled": False, "type": "smb", "host": "", "share": "", "subpath": "unraid-backups",

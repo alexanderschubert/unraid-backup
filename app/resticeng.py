@@ -420,12 +420,21 @@ def select_keep(timestamps, keep_last=7, keep_daily=0, keep_weekly=0, keep_month
     return keep
 
 
+def plan_of(snap):
+    return tag_value(snap, "plan") or "standard"
+
+
 def runs_to_forget(snaps, **policy):
     """-> (zu löschende Snapshot-IDs, gelöschte Lauf-Zeitstempel). Unvollständige Läufe (ohne Meta) werden
     erst gelöscht, wenn sie älter als ein Tag sind (könnten sonst gerade entstehen)."""
     import datetime
     comp = complete_runs(snaps)
-    keep = select_keep([ts for ts, _, _ in comp], **policy)
+    parts = {}                                    # Aufbewahrung getrennt je Plan (Zeitplan), damit z. B. stündliche
+    for ts, _, meta in comp:                      # Läufe die täglichen nicht verdrängen
+        parts.setdefault(plan_of(meta), []).append(ts)
+    keep = set()
+    for tss in parts.values():
+        keep |= select_keep(tss, **policy)
     drop_ts = [ts for ts, _, _ in comp if ts not in keep]
     ids = []
     runs = group_runs(snaps)

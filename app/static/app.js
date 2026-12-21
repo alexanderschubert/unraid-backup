@@ -239,7 +239,7 @@ async function startBackup(ids, selection, targets, remember) {
 
 const PAGES = {
   async dashboard() {
-    const [st, inv] = await Promise.all([get("status"), get("inventory")]);
+    const [st, inv, pv, cfgNow] = await Promise.all([get("status"), get("inventory"), get("plans").catch(() => null), get("config")]);
     S.status = st; renderNav();
     const d = st.destination, used = d.total ? (1 - d.free / d.total) * 100 : 0;
     const lb = st.last_backup;
@@ -285,16 +285,9 @@ const PAGES = {
         stat("Gespeicherte Backups", String(st.backups), d.share ? `auf ${d.share}` : "im Ziel " + d.path, null, "stack"),
         stat("Speicherplatz im Ziel", fmtBytes(d.free) + " frei", `von ${fmtBytes(d.total)}`, h("div", { class: "bar" }, h("i", { style: `width:${used}%` })), "hdd"),
         stat("Zeitplan", st.schedule_enabled && st.next_run ? fmtDate(st.next_run) : "Aus", st.schedule_enabled ? "nächster Lauf" : "Automatische Backups sind deaktiviert", null, "gear")),
-      h("h3", { style: "margin-top:28px" }, "Was auf diesem Server läuft"),
-      h("div", { class: "grid g2" },
-        h("div", { class: "card" }, h("h2", {}, `Docker-Container (${inv.containers.length || inv.templates.length})`),
-          h("div", { class: "chips" }, (inv.containers.length ? inv.containers.map((c) => c.name) : inv.templates).map((n) => h("span", { class: "chip" }, n)),
-            !inv.containers.length && !inv.templates.length ? h("span", { class: "muted" }, "nichts gefunden") : null)),
-        h("div", { class: "card" }, h("h2", {}, `Plugins (${inv.plugins.length})`),
-          h("div", { class: "chips" }, inv.plugins.map((n) => h("span", { class: "chip" }, n)), inv.plugins.length ? null : h("span", { class: "muted" }, "nichts gefunden"))),
-        h("div", { class: "card" }, h("h2", {}, `Virtuelle Maschinen (${inv.vms.length})`),
-          h("div", { class: "chips" }, inv.vms.map((v) => h("span", { class: "chip" }, v.name)),
-            inv.vms.length ? null : h("span", { class: "muted" }, st.tools.virsh ? "keine VMs" : "libvirt nicht verfügbar – VM-Liste erst im Unraid-Betrieb")))));
+      pv ? sourcesView(pv, cfgNow, st) : null,
+      h("div", { class: "card", style: "margin-top:18px" }, h("h2", {}, `Plugins (${inv.plugins.length})`),
+        h("div", { class: "chips" }, inv.plugins.map((n) => h("span", { class: "chip" }, n)), inv.plugins.length ? null : h("span", { class: "muted" }, "nichts gefunden"))));
   },
 
   async backup() {
@@ -760,6 +753,30 @@ const PAGES = {
               }) }, "Notfallschlüssel erzeugen")));
     };
     drawSec();
+    // ---- Zeitpläne ----
+    c.schedules = c.schedules || [];
+    const schedBox = h("div", {});
+    const daysPick = (obj) => h("div", { class: "days" }, dayNames.map((n, d) => h("label", {}, h("input", { type: "checkbox", checked: obj.days.includes(d),
+      onchange: (e) => { const x = new Set(obj.days); e.target.checked ? x.add(d) : x.delete(d); obj.days = [...x].sort(); } }), h("span", {}, n))));
+    const drawSched = () => {
+      const one = (sc, std) => h("div", { class: "card", style: "background:var(--panel2);box-shadow:none;margin-bottom:12px;padding:16px" },
+        h("div", { class: "row", style: "margin-bottom:10px" },
+          std ? h("b", {}, "Standard") : h("input", { type: "text", value: sc.name, placeholder: "Name", style: "max-width:220px", oninput: (e) => { sc.name = e.target.value; } }),
+          h("span", { class: "spacer" }),
+          std ? h("label", { class: "switch" }, h("input", { type: "checkbox", checked: sc.enabled, onchange: (e) => { sc.enabled = e.target.checked; } }), h("div", {}, "aktiv"))
+              : h("button", { class: "btn sm danger", onclick: () => { c.schedules = c.schedules.filter((x) => x !== sc); drawSched(); } }, "Entfernen")),
+        h("div", { class: "row", style: "align-items:flex-start;gap:20px" },
+          h("div", {}, h("label", { class: "f" }, "Uhrzeit"), h("input", { type: "time", value: sc.time, style: "width:130px", oninput: (e) => { sc.time = e.target.value; } })),
+          h("div", {}, h("label", { class: "f" }, "Wochentage"), daysPick(sc))));
+      schedBox.replaceChildren(
+        h("p", { class: "muted", style: "margin-top:0" }, "Jede Quelle, jeder Container und jede VM kann in der Übersicht einem Zeitplan zugeordnet werden. Ohne eigene Wahl gilt „Standard“. Läuft eine Quelle in mehreren Plänen, bleiben je Plan die letzten Läufe erhalten."),
+        one(c.schedule, true), ...c.schedules.map((x) => one(x, false)),
+        h("button", { class: "btn", onclick: () => {
+          const base = "plan"; let n = 1; while (c.schedules.some((x) => x.id === base + n)) n++;
+          c.schedules.push({ id: base + n, name: "Zeitplan " + (c.schedules.length + 1), time: "04:00", days: [0, 1, 2, 3, 4, 5, 6] }); drawSched();
+        } }, "+ Zeitplan"));
+    };
+    drawSched();
     // ---- Zugang zur Oberfläche ----
     const accBox = h("div", {});
     const drawAcc = () => {
@@ -905,13 +922,7 @@ const PAGES = {
           sw("VMs vor Backup herunterfahren", "Für konsistente VM-Disks. VMs werden danach wieder gestartet.", "stop_vms"),
           sw("Datenbanken als Dump sichern", "PostgreSQL- und MariaDB/MySQL-Container werden vor dem Backup per Dump gesichert (konsistent, auch bei laufendem Container).", "enabled", c.db_dumps),
           sw("SQLite-Dateien in Appdata mitsichern", "Sucht .db/.sqlite-Dateien und sichert sie per sqlite3-Backup. Kann bei großem Appdata (z. B. Plex) dauern.", "sqlite", c.db_dumps)),
-        h("div", { class: "card" }, h("h2", {}, "Zeitplan"),
-          sw("Automatisch sichern", "Läuft nur, solange dieser Dienst läuft.", "enabled", c.schedule),
-          h("div", { class: "field" }, h("label", { class: "f" }, "Uhrzeit"),
-            h("input", { type: "time", value: c.schedule.time, oninput: (e) => { c.schedule.time = e.target.value; } })),
-          h("div", { class: "field" }, h("label", { class: "f" }, "Wochentage"),
-            h("div", { class: "days" }, dayNames.map((n, d) => h("label", {}, h("input", { type: "checkbox", checked: c.schedule.days.includes(d),
-              onchange: (e) => { const s = new Set(c.schedule.days); e.target.checked ? s.add(d) : s.delete(d); c.schedule.days = [...s].sort(); } }), h("span", {}, n))))))),
+        h("div", { class: "card" }, h("h2", {}, "Zeitpläne"), schedBox)),
       h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Verschlüsselung & Notfallschlüssel"), secBox),
       h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Zugang zur Oberfläche"), accBox),
       h("div", { class: "card", style: "margin-top:16px" }, h("h2", {}, "Benachrichtigungen"), nBox),
@@ -986,6 +997,94 @@ const PAGES = {
   },
 };
 
+
+
+/* ---------------------------------------------------------------- Quellen, Zeitpläne und Ziele (Übersicht) */
+const DAYS = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
+function schedText(sc) {
+  if (!sc) return "";
+  const d = sc.days.length === 7 ? "täglich" : sc.days.map((x) => DAYS[x]).join(", ");
+  return `${d} ${sc.time}`;
+}
+async function savePlans(patch) {
+  S.config = await api("PUT", "config", patch);
+  S.status = await get("status");
+  render();
+}
+function sourcesView(pv, cfg, st) {
+  const targets = cfg.targets || [], scheds = pv.schedules;
+  const plans = JSON.parse(JSON.stringify(cfg.plans || {}));
+  const off = new Set(cfg.sources_off || []);
+  const schedById = new Map(scheds.map((x) => [x.id, x]));
+  const tChips = (r) => {
+    const names = r.targets ? r.targets.map((id) => (targets.find((t) => t.id === id) || { name: id }).name) : ["alle Ziele"];
+    return h("button", { class: "chipbtn", title: "Ziele ändern", onclick: () => editTargetsOf(r) }, ...names.map((n) => h("span", { class: "chip" }, n)),
+      r.inherited ? h("span", { class: "muted", style: "font-size:11.5px" }, "übernommen") : null);
+  };
+  const schedSelect = (r) => {
+    const canInherit = r.kind === "container" || r.kind === "vm";
+    const parentLabel = r.kind === "container" ? "Appdata" : "VM-Quelle";
+    const sel = h("select", { class: "sm", onchange: (e) => {
+      const v = e.target.value;
+      if (v === "inherit") delete plans[r.key];
+      else plans[r.key] = { schedule: v, targets: (plans[r.key] || {}).targets || (r.own || !canInherit ? r.targets : r.targets) || null };
+      guard(() => savePlans({ plans }))();
+    } },
+      canInherit ? h("option", { value: "inherit", selected: !r.own }, `Wie ${parentLabel}`) : null,
+      scheds.map((x) => h("option", { value: x.id, selected: (r.own || !canInherit) && r.schedule === x.id }, x.name + (x.enabled ? "" : " (aus)") + " · " + schedText(x))),
+      h("option", { value: "off", selected: (r.own || !canInherit) && r.schedule === "off" }, "Nur manuell"));
+    return sel;
+  };
+  const editTargetsOf = (r) => modal((box, close) => {
+    const canInherit = r.kind === "container" || r.kind === "vm";
+    let mode = r.targets ? "some" : "all", pick = new Set(r.targets || targets.map((t) => t.id));
+    const list = h("div", { class: "chips", style: "margin:10px 0" }, targets.map((t) => h("label", { class: "chip", style: "cursor:pointer;gap:8px" },
+      h("input", { type: "checkbox", checked: pick.has(t.id), onchange: (e) => { e.target.checked ? pick.add(t.id) : pick.delete(t.id); mode = "some"; } }), t.name)));
+    box.append(h("h2", {}, "Ziele für " + r.label),
+      h("p", { class: "muted" }, "Wohin sollen die Backups dieser Quelle gehen?"),
+      h("label", { class: "switch" }, h("input", { type: "radio", name: "tm", checked: mode === "all", onchange: () => { mode = "all"; } }), h("div", {}, "Alle Ziele", h("small", {}, "auch später hinzugefügte"))),
+      h("label", { class: "switch", style: "margin-top:10px" }, h("input", { type: "radio", name: "tm", checked: mode === "some", onchange: () => { mode = "some"; } }), h("div", {}, "Nur diese Ziele:")), list,
+      h("div", { class: "row" }, canInherit && r.own ? h("button", { class: "btn", onclick: () => { delete plans[r.key]; close(); guard(() => savePlans({ plans }))(); } }, "Übernehmen") : null,
+        h("span", { class: "spacer" }), h("button", { class: "btn", onclick: close }, "Abbrechen"),
+        h("button", { class: "btn primary", onclick: () => {
+          const tg = mode === "all" ? null : [...pick];
+          if (mode === "some" && !tg.length) return toast("Mindestens ein Ziel wählen", true);
+          plans[r.key] = { schedule: r.schedule, targets: tg };
+          close(); guard(() => savePlans({ plans }))();
+        } }, "Speichern")));
+  });
+  const toggleRow = (r) => guard(async () => {
+    if (r.kind === "container" || r.kind === "vm") {
+      r.enabled ? off.add(r.key) : off.delete(r.key);
+      await savePlans({ sources_off: [...off] });
+    } else {
+      const items = cfg.items.map((i) => (i.id === r.item ? Object.assign({}, i, { enabled: !r.enabled }) : i));
+      await savePlans({ items });
+    }
+  });
+  const row = (r, locked) => {
+    const state = r.state ? h("span", { class: "pill " + (r.state === "running" ? "ok" : ""), style: "margin-left:8px" }, r.state === "running" ? "läuft" : r.state === "exited" || r.state === "shut off" ? "aus" : r.state) : null;
+    const tg = h("div", { class: "tg" + (r.enabled ? " on" : ""), title: locked ? "folgt der Quelle" : r.enabled ? "Ausschalten" : "Einschalten", onclick: locked ? null : toggleRow(r) });
+    if (locked) tg.style.opacity = ".4";
+    return h("div", { class: "item" + (r.enabled ? "" : " off") }, tg,
+      h("div", { class: "nm" }, h("b", {}, r.label), state, h("small", {}, [r.sub, r.size != null && r.dirs ? fmtBytes(r.size) : "", r.no_data ? "keine eigenen Daten in appdata" : "", (r.other && r.other.length) ? "weitere Daten nicht enthalten: " + r.other.join(", ") : ""].filter(Boolean).join(" · "))),
+      r.enabled ? schedSelect(r) : h("span", { class: "muted" }, "—"),
+      r.enabled ? tChips(r) : h("span", { class: "muted" }, ""),
+      h("span", {}));
+  };
+  const section = (title, hint, rows, head) => rows.length ? h("div", {}, h("div", { class: "sec-h" }, h("h2", { style: "margin:0;font-size:18px" }, title), hint ? h("span", { class: "muted" }, hint) : null), h("div", { class: "card list" }, rows)) : null;
+  const sys = pv.items.filter((r) => r.exists || r.enabled).map((r) => row(r));
+  const conts = pv.containers.filter((r) => !r.no_data || r.kind === "rest" && r.dirs.length).map((r) => row(r, r.kind === "rest"));
+  const vms = pv.vms.filter((r) => !r.no_data).map((r) => row(r, r.kind === "rest"));
+  const folders = [];
+  const scheduleSummary = h("div", { class: "muted", style: "margin:6px 2px 0;font-size:12.5px" }, "Zeitpläne: ", scheds.map((x) => `${x.name}: ${x.enabled ? schedText(x) : "aus"}${x.next ? " (nächster Lauf " + fmtDate(x.next) + ")" : ""}`).join(" · "), " – bearbeiten unter Einstellungen → Zeitpläne.");
+  return h("div", {},
+    section("System", "Das Wichtigste für eine Neuinstallation", sys),
+    pv.appdata ? h("div", { class: "sec-h" }, h("h2", { style: "margin:0;font-size:18px" }, `Docker-Container`), h("span", { class: "muted" }, "Appdata: ", h("b", {}, pv.appdata.enabled ? "aktiv" : "aus"))) : null,
+    conts.length ? h("div", { class: "card list" }, conts) : pv.appdata ? h("div", { class: "card muted" }, "Keine Container mit Daten in appdata gefunden.") : null,
+    vms.length ? section("Virtuelle Maschinen", null, vms) : null,
+    scheduleSummary);
+}
 
 /* ---------------------------------------------------------------- Protokoll */
 const KIND_LABEL = { backup: "Backup", restore: "Wiederherstellung", verify: "Prüfung", restoretest: "Restore-Test" };

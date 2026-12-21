@@ -158,7 +158,7 @@ def list_runs(cfg, errors=None):
             out.append({
                 "name": "@%s/%s" % (t["id"], ts), "engine": "restic", "target": t["id"], "target_name": t["name"],
                 "host": meta.get("hostname", ""), "ts": ts, "created": meta.get("time", "")[:19],
-                "unraid_version": R.tag_value(meta, "unraid"),
+                "unraid_version": R.tag_value(meta, "unraid"), "plan": R.plan_of(meta),
                 "items": [{"id": i, "bytes_stored": 0} for i in items],
                 "encrypted": True, "databases": [], "size": int(size) if size and size.isdigit() else 0})
     return out
@@ -246,7 +246,7 @@ Nie direkt auf Array-Disks schreiben (Parität!).
 """
 
 
-def run_backup(job, cfg, item_ids, selection=None, target_ids=None):
+def run_backup(job, cfg, item_ids, selection=None, target_ids=None, plan="manual"):
     selection = selection or {}
     items = [i for i in cfg["items"] if i["id"] in item_ids]
     if not items:
@@ -300,7 +300,7 @@ def run_backup(job, cfg, item_ids, selection=None, target_ids=None):
             job.step = "VMs herunterfahren"
             stopped_v = engine.stop_vms(job)
 
-        plan = []
+        todo = []
         for it in items:
             job.check()
             src = it["path"]
@@ -320,10 +320,10 @@ def run_backup(job, cfg, item_ids, selection=None, target_ids=None):
             job.step = "Ermittle Größen …"
             total = engine.SIZES.measure(it["id"], src) if members is None else \
                 sum(engine.SIZES.measure(it["id"] + "/" + m, os.path.join(src, m)) for m in members)
-            plan.append((it, members, total))
-        if not plan:
+            todo.append((it, members, total))
+        if not todo:
             raise RuntimeError("Nichts gesichert – keine der Quellen existiert.")
-        one = sum(p[2] for p in plan) or 1
+        one = sum(p[2] for p in todo) or 1
         grand = one * len(repos)
         job.report(0, grand)
         job.say("Gesamtumfang ca. %s%s" % (engine.human(one), " je Ziel" if len(repos) > 1 else ""))
@@ -333,7 +333,7 @@ def run_backup(job, cfg, item_ids, selection=None, target_ids=None):
 
         for t, repo in repos:
             entries, warn_total = [], 0
-            for it, members, total in plan:
+            for it, members, total in todo:
                 job.check()
                 job.step = "%s → %s" % (it["label"], t["name"])
                 job.say("Sichere %s%s nach %s …" % (it["id"], " (%d Ordner)" % len(members) if members is not None else "", t["name"]))
@@ -392,6 +392,8 @@ def run_backup(job, cfg, item_ids, selection=None, target_ids=None):
                         with open(os.path.join(mdir, "vm-xml", n + ".xml"), "w") as f:
                             f.write(x)
                 tags = [run_tag, "meta", "size:%d" % raw_total]
+                if re.match(r"^[a-z0-9][a-z0-9_-]{0,23}$", plan or ""):
+                    tags.append("plan:" + plan)
                 if manifest["unraid_version"] and re.match(r"^[A-Za-z0-9._-]+$", manifest["unraid_version"]):
                     tags.append("unraid:" + manifest["unraid_version"])
                 repo.backup(job, mdir, tags, host)

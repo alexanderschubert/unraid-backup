@@ -164,5 +164,15 @@ assert T.sanitize(dict(t4, repo_password=""), t4p)["repo_password"] == "altes-pa
 assert runs.open_repo(t4p, create=False).exists()
 assert oct(os.stat(cfgdir + "/pw/fremd").st_mode & 0o777) == "0o600"
 j = run(lambda j: runs.run_backup(j, dict(cfg, targets=[t4p]), ["flash"])); assert j.state == "done", j.error     # Backup in das fremde Repository
+# Plan-Tag und Aufbewahrung je Plan: häufige Läufe verdrängen seltene nicht
+t5 = {"id": "plan", "name": "Plan", "kind": "folder", "enabled": True, "path": os.path.join(root, "ziel5")}
+cfg5 = dict(cfg, targets=[t5], retention=2)
+for pl in ("woche", "woche", "stuendlich", "woche", "stuendlich", "stuendlich", "stuendlich"):
+    time.sleep(1.1)
+    j = run(lambda j: runs.run_backup(j, cfg5, ["flash"], None, None, pl)); assert j.state == "done", j.error
+runs.invalidate()
+by = {}
+for r in runs.list_runs(cfg5): by.setdefault(r["plan"], []).append(r["ts"])
+assert {k: len(v) for k, v in by.items()} == {"woche": 2, "stuendlich": 2}, by
 shutil.rmtree(root)
 print("RUNS-TESTS OK")
