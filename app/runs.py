@@ -318,6 +318,22 @@ def run_backup(job, cfg, item_ids, selection=None, target_ids=None, plan="manual
     stopped_c, stopped_v = [], []
     dbc = cfg.get("db_dumps") or {}
     db_entries = {}
+    # Nur was wirklich betroffen ist: Container/VMs, deren Ordner in diesem Lauf gesichert werden
+    cont_names, dump_names, sqlite_dirs, vm_names = set(), None, None, set()
+    if "appdata" in ids:
+        app_item = next(i for i in items if i["id"] == "appdata")
+        members = selection.get("appdata")
+        cont_names = engine.affected_by(engine.containers_catalog(app_item["path"]), members)
+        if members is not None:
+            dump_names = cont_names
+            sqlite_dirs = [os.path.join(app_item["path"], m) for m in members]
+    if "dockerimg" in ids:
+        cont_names = None                       # das Docker-Image gehört allen
+    if "libvirt" in ids:
+        vm_names = None
+    elif "domains" in ids:
+        dom = next(i for i in items if i["id"] == "domains")
+        vm_names = engine.affected_by(engine.vms_catalog(dom["path"]), selection.get("domains"))
     try:
         # Datenbank-Dumps zuerst (Container laufen noch)
         if dbc.get("enabled") and "appdata" in ids:
@@ -325,13 +341,14 @@ def run_backup(job, cfg, item_ids, selection=None, target_ids=None, plan="manual
             app_item = next(i for i in items if i["id"] == "appdata")
             for t, repo in repos:
                 job.step = "Datenbanken sichern (%s)" % t["name"]
-                db_entries[t["id"]] = dbdump.dump_to_repo(job, repo, run_tag, host, dbc, app_item["path"])
+                db_entries[t["id"]] = dbdump.dump_to_repo(job, repo, run_tag, host, dbc, app_item["path"],
+                                                       only=dump_names, sqlite_dirs=sqlite_dirs)
         if cfg.get("stop_containers") and ids & {"appdata", "dockerimg"}:
             job.step = "Container stoppen"
-            stopped_c = engine.stop_containers(job)
+            engine.stop_containers(job, stopped_c, cont_names)
         if cfg.get("stop_vms") and ids & {"domains", "libvirt"}:
             job.step = "VMs herunterfahren"
-            stopped_v = engine.stop_vms(job)
+            engine.stop_vms(job, stopped_v, vm_names)
 
         todo = []
         for it in items:

@@ -549,38 +549,52 @@ def _self_container_ids():
     return {socket.gethostname()}
 
 
-def stop_containers(job):
+def stop_containers(job, stopped=None, only=None):
+    """Stoppt laufende Container und gibt sie zurück. `only`: nur diese Namen (None = alle).
+    Jeder Container wird VOR dem Stoppen in `stopped` eingetragen, damit er auch nach Abbruch oder Fehler
+    wieder gestartet wird. Datenbanken werden zuletzt gestoppt (und damit zuerst wieder gestartet)."""
+    stopped = [] if stopped is None else stopped
     if not which("docker"):
         job.say("docker nicht verfügbar – Container werden nicht gestoppt.", "warn")
-        return []
-    rc, out = _run(["docker", "ps", "--format", "{{.ID}}\t{{.Names}}"])
+        return stopped
+    import dbdump
+    rc, out = _run(["docker", "ps", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}"])
     mine = _self_container_ids()
     targets = []
     for line in out.splitlines():
-        cid, _, name = line.partition("\t")
-        if cid in mine or any(cid.startswith(m) or m.startswith(cid) for m in mine):
+        cid, name, image = (line.split("\t") + ["", ""])[:3]
+        if not cid or any(cid.startswith(m) or m.startswith(cid) for m in mine):
             continue
-        targets.append((cid, name))
-    for cid, name in targets:
+        if only is not None and name not in only:
+            continue
+        targets.append((bool(dbdump.kind_of(image)), cid, name))
+    for _, cid, name in sorted(targets, key=lambda t: t[0]):
         job.check()
         job.say("Stoppe Container %s …" % name)
+        stopped.append((cid, name))
         _run(["docker", "stop", "-t", "60", cid], timeout=120)
-    return targets
+    return stopped
 
 
 def start_containers(job, targets):
-    for cid, name in targets:
+    for cid, name in reversed(targets):
         job.say("Starte Container %s …" % name)
-        _run(["docker", "start", cid], timeout=60)
+        rc, out = _run(["docker", "start", cid], timeout=60)
+        if rc != 0:
+            job.say("Container %s ließ sich nicht starten – bitte von Hand starten." % name, "error")
 
 
-def stop_vms(job):
+def stop_vms(job, stopped=None, only=None):
+    """Wie stop_containers, für laufende VMs."""
+    stopped = [] if stopped is None else stopped
     if not which("virsh"):
-        return []
+        return stopped
     rc, out = _run(["virsh", "-q", "list", "--name"])
-    vms = [v for v in out.split("\n") if v.strip()]
+    vms = [v.strip() for v in out.split("\n") if v.strip() and (only is None or v.strip() in only)]
     for v in vms:
+        job.check()
         job.say("Fahre VM %s herunter …" % v)
+        stopped.append(v)
         _run(["virsh", "shutdown", v])
     deadline = time.time() + 180
     while vms and time.time() < deadline:
@@ -589,13 +603,18 @@ def stop_vms(job):
         if not [v for v in out.split("\n") if v.strip() in vms]:
             break
         time.sleep(3)
-    return vms
+    return stopped
 
 
 def start_vms(job, vms):
     for v in vms:
         job.say("Starte VM %s …" % v)
         _run(["virsh", "start", v])
+
+
+def affected_by(catalog, members):
+    """Namen der Container/VMs, deren Ordner gesichert werden. members=None: alle mit Daten dort."""
+    return {c["name"] for c in catalog if c["dirs"] and (members is None or set(c["dirs"]) & set(members))}
 
 
 # --------------------------------------------------------------------------
@@ -908,10 +927,10 @@ def run_backup(job, cfg, item_ids, selection=None):
                                          recipient, dbc, app_item["path"])
         if cfg.get("stop_containers") and ids & {"appdata", "dockerimg"}:
             job.step = "Container stoppen"
-            stopped_c = stop_containers(job)
+            stop_containers(job, stopped_c)
         if cfg.get("stop_vms") and ids & {"domains", "libvirt"}:
             job.step = "VMs herunterfahren"
-            stopped_v = stop_vms(job)
+            stop_vms(job, stopped_v)
 
         # Größen vorab ermitteln -> Gesamtfortschritt und Restzeit in Bytes
         plan = []
