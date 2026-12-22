@@ -164,6 +164,39 @@ def list_runs(cfg, errors=None):
     return out
 
 
+def last_backups(cfg, errors=None):
+    """Wann wurde welche Quelle zuletzt gesichert? Abgeleitet aus den Pfaden der Snapshots.
+    -> {"full": {item_id: {time,target}}, "dirs": {"item_id/ordner": {time,target}}}  (full = ganze Quelle)"""
+    paths = {i["id"]: i["path"].rstrip("/") or "/" for i in cfg.get("items", [])}
+    out = {"full": {}, "dirs": {}}
+
+    def put(kind, key, t, name):
+        if t > out[kind].get(key, {}).get("time", ""):
+            out[kind][key] = {"time": t, "target": name}
+
+    for tg in cfg.get("targets", []):
+        if not tg.get("enabled", True):
+            continue
+        try:
+            found = _runs_of(tg)
+        except Exception as e:  # noqa
+            if errors is not None:
+                errors[tg["id"]] = str(e)
+            continue
+        for _, snaps, _meta in found:
+            for snap in snaps:
+                iid = R.tag_value(snap, "item")
+                if iid not in paths:
+                    continue
+                when = snap.get("time", "")[:19]
+                for pth in snap.get("paths") or []:
+                    if (pth.rstrip("/") or "/") == paths[iid]:
+                        put("full", iid, when, tg["name"])
+                    elif os.path.dirname(pth) == paths[iid]:
+                        put("dirs", iid + "/" + os.path.basename(pth), when, tg["name"])
+    return out
+
+
 def parse_name(cfg, name):
     m = NAME_RE.match(name or "")
     if not m:

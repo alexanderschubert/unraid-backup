@@ -100,6 +100,10 @@ w(one + "/nextcloud/cfg.php", "ALT")
 j = run(lambda j: runs.run_restore(j, cfg, name, [{"id": "appdata", "target": one, "only": []}])); assert j.state == "done", j.error
 assert open(one + "/nextcloud/cfg.php").read() == "NC" and [d for d in os.listdir(one) if d.startswith("nextcloud.pre-restore-")]
 j = run(lambda j: runs.run_restore(j, cfg, name, [{"id": "appdata", "target": one, "only": [], "conflict": "quatsch"}])); assert j.state == "error"
+# letzte Sicherung je Quelle
+lb = runs.last_backups(cfg)
+assert lb["full"]["appdata"]["target"] == "Lokal" and lb["full"]["flash"]["time"][:4].isdigit() and not lb["dirs"], lb
+
 # Fehler: relativer Pfad, unbekanntes Element, Pfad mit ..
 for s_ in ([{"id": "flash", "target": "relativ"}], [{"id": "gibtsnicht", "target": "/x"}], [{"id": "appdata", "target": full, "only": ["../x"]}]):
     j = run(lambda j: runs.run_restore(j, cfg, name, s_)); assert j.state == "error", s_
@@ -154,6 +158,8 @@ assert len([r for r in runs.list_runs(cfg) if r["target"] == "lokal"]) == 2
 
 # Auswahl einzelner Ordner beim Sichern
 j = run(lambda j: runs.run_backup(j, cfg, ["appdata"], {"appdata": ["nextcloud"]}, ["zweit"])); assert j.state == "done", j.error
+runs.invalidate(); lb = runs.last_backups(cfg)
+assert lb["dirs"]["appdata/nextcloud"]["target"] == t2["name"] and "appdata/plex" not in lb["dirs"], lb
 runs.invalidate()
 newest = [r for r in runs.list_runs(cfg) if r["target"] == "zweit"][0]["name"]
 m = runs.load_manifest(cfg, newest)

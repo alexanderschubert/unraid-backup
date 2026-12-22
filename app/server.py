@@ -836,6 +836,9 @@ class Handler(BaseHTTPRequestHandler):
                                 size_of=lambda iid, d: engine.SIZES.get(iid + "/" + d, os.path.join(next(i["path"] for i in cfg["items"] if i["id"] == iid), d)))
             ov["schedules"] = [dict(x, next=(next_run_of(x).isoformat() if next_run_of(x) else None)) for x in ov["schedules"]]
             return self._send(200, ov)
+        if path == "lastbackups" and method == "GET":
+            errs = {}
+            return self._send(200, dict(runs.last_backups(cfg, errs), errors=errs))
         if path == "sources" and method == "GET":
             return self._send(200, {"containers": engine.containers_catalog(), "vms": engine.vms_catalog()})
         if path == "items" and method == "GET":
