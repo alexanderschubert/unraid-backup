@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <Container version="2">
-  <Name>unraid-backup</Name>
-  <Repository>ghcr.io/alexanderschubert/unraid-backup:latest</Repository>
+  <Name>unraid-backup-manager</Name>
+  <Repository>ghcr.io/alexanderschubert/unraid-backup-manager:latest</Repository>
   <Registry/>
   <Network>bridge</Network>
   <Privileged>false</Privileged>
@@ -10,7 +10,7 @@
   <Overview>Komplett-Backup und Wiederherstellung für Unraid: Stick-Konfiguration, Appdata, VMs, Plugins. Moderne Web-GUI.</Overview>
   <Category>Backup: Tools:</Category>
   <WebUI>http://[IP]:[PORT:8787]/</WebUI>
-  <Icon>https://raw.githubusercontent.com/alexanderschubert/unraid-backup/main/assets/logo/icon-256.png</Icon>
+  <Icon>https://raw.githubusercontent.com/alexanderschubert/unraid-backup-manager/main/assets/logo/icon-256.png</Icon>
   <Config Name="WebUI-Port" Target="8787" Default="8787" Mode="tcp" Description="" Type="Port" Display="always" Required="true">8787</Config>
   <Config Name="Unraid-Stick" Target="/boot" Default="/boot" Mode="rw" Description="Unraid-Stick" Type="Path" Display="always" Required="true">/boot</Config>
   <Config Name="Plugin-Icons" Target="/usr/local/emhttp/plugins" Default="/usr/local/emhttp/plugins" Mode="ro" Description="Nur lesend: damit die Plugins in der Übersicht ihr Icon zeigen (optional)" Type="Path" Display="advanced" Required="false">/usr/local/emhttp/plugins</Config>

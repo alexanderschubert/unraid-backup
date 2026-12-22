@@ -1,8 +1,8 @@
 # Image bauen, ausprobieren und veröffentlichen (GitHub Container Registry):
-#   ghcr.io/<konto>/unraid-backup:latest   Stand von main
-#   ghcr.io/<konto>/unraid-backup:dev      Stand von dev (zum Ausprobieren auf dem NAS)
-#   ghcr.io/<konto>/unraid-backup:1.2.3    Versions-Tag v1.2.3
-#   ghcr.io/<konto>/unraid-backup:sha-...  jeder einzelne Stand
+#   ghcr.io/<konto>/unraid-backup-manager:latest   Stand von main
+#   ghcr.io/<konto>/unraid-backup-manager:dev      Stand von dev (zum Ausprobieren auf dem NAS)
+#   ghcr.io/<konto>/unraid-backup-manager:1.2.3    Versions-Tag v1.2.3
+#   ghcr.io/<konto>/unraid-backup-manager:sha-...  jeder einzelne Stand
 # Bei Pull Requests wird nur gebaut und geprüft, nichts veröffentlicht.
 name: Image
 
@@ -71,7 +71,7 @@ jobs:
           for t in zstd tar age sqlite3 restic rclone ssh-keyscan mount.cifs mount.nfs smbclient; do
             docker exec probe sh -c "command -v $t" >/dev/null || fehler "Werkzeug fehlt: $t"
           done
-          curl -fsS http://localhost:8787/ | grep -q 'Unraid Backup' || fehler "Oberfläche fehlt"
+          curl -fsS http://localhost:8787/ | grep -q 'Unraid Backup Manager' || fehler "Oberfläche fehlt"
           echo "Probelauf bestanden."
 
       - name: restic-Tests im Image (festgelegte restic-Version)

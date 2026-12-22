@@ -5,7 +5,7 @@ Die Testversion läuft **neben** der normalen Version: eigener Port (8788), eige
 
 ## 1. Zugriff auf das Image
 
-Das Image liegt in der GitHub-Registry `ghcr.io/alexanderschubert/unraid-backup:dev`. Solange das Paket privat ist, brauchst du einen Login:
+Das Image liegt in der GitHub-Registry `ghcr.io/alexanderschubert/unraid-backup-manager:dev`. Solange das Paket privat ist, brauchst du einen Login:
 
 1. Auf GitHub: *Settings → Developer settings → Personal access tokens → Tokens (classic) → Generate new token (classic)*.
    Nur **`read:packages`** anhaken (kein `repo`). Fine-grained Tokens funktionieren für `ghcr.io` nicht.
@@ -15,21 +15,21 @@ Das Image liegt in der GitHub-Registry `ghcr.io/alexanderschubert/unraid-backup:
    ```
    Passwort = der Token (wird beim Tippen nicht angezeigt). Der Login geht beim Neustart von Unraid verloren (nur nötig für Updates).
 
-*Alternative ohne Token:* GitHub → Profil → *Packages* → `unraid-backup` → *Package settings* → *Change visibility* → *Public*.
+*Alternative ohne Token:* GitHub → Profil → *Packages* → `unraid-backup-manager` → *Package settings* → *Change visibility* → *Public*.
 Das Image enthält nur den Programmcode, keine Zugangsdaten.
 
 ## 2. Container anlegen
 
 **Variante A – Vorlage:** Die Datei `docker/unraid-template-dev.xml` aus dem Repository nach
-`/boot/config/plugins/dockerMan/templates-user/my-unraid-backup-dev.xml` kopieren. Dann *Docker → Add Container → Template:
-unraid-backup-dev* wählen und *Apply*.
+`/boot/config/plugins/dockerMan/templates-user/my-unraid-backup-manager-dev.xml` kopieren. Dann *Docker → Add Container → Template:
+unraid-backup-manager-dev* wählen und *Apply*.
 
 **Variante B – von Hand:** *Docker → Add Container*, Felder:
 
 | Feld | Wert |
 |---|---|
-| Name | `unraid-backup-dev` |
-| Repository | `ghcr.io/alexanderschubert/unraid-backup:dev` |
+| Name | `unraid-backup-manager-dev` |
+| Repository | `ghcr.io/alexanderschubert/unraid-backup-manager:dev` |
 | Network Type | Bridge |
 | Extra Parameters | `--cap-add=SYS_ADMIN` (nötig für SMB/NFS-Ziele) |
 | Port | Host 8788 → Container 8787 |
@@ -45,7 +45,7 @@ unraid-backup-dev* wählen und *Apply*.
 
 **Symbol im Docker-Tab:** Die Vorlagen verweisen auf das Logo im Repository. Bei einem schon angelegten Container unter
 *Docker → Container → Edit → Advanced View → Icon URL* eintragen:
-`https://raw.githubusercontent.com/alexanderschubert/unraid-backup/main/assets/logo/icon-256.png`
+`https://raw.githubusercontent.com/alexanderschubert/unraid-backup-manager/main/assets/logo/icon-256.png`
 Unraid lädt das Bild ohne Anmeldung; es erscheint erst, wenn das Repository öffentlich ist.
 
 ## 3. Was du testen solltest
@@ -60,7 +60,7 @@ das stoppt beim Backup kurz die Container, deren Daten gesichert werden; zum ers
 
 ## 4. Aktualisieren
 
-Nach jedem Merge nach `dev` baut GitHub ein neues `:dev`-Image. *Docker → unraid-backup-dev → Force update*
+Nach jedem Merge nach `dev` baut GitHub ein neues `:dev`-Image. *Docker → unraid-backup-manager-dev → Force update*
 (bzw. „Check for updates“).
 
 ## 5. Wieder entfernen

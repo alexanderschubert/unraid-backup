@@ -858,7 +858,7 @@ def apply_retention(job, cfg):
 # --------------------------------------------------------------------------
 # Backup
 # --------------------------------------------------------------------------
-RESTORE_TXT = """UNRAID BACKUP – WIEDERHERSTELLUNG
+RESTORE_TXT = """UNRAID BACKUP MANAGER – WIEDERHERSTELLUNG
 ==================================
 Erstellt: {created}   Server: {host}   Unraid: {version}
 
