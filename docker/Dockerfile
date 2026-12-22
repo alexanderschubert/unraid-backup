@@ -25,6 +25,9 @@ FROM alpine:3.20
 RUN apk add --no-cache python3 tar zstd pigz util-linux docker-cli libvirt-client cifs-utils nfs-utils samba-client age sqlite openssh-client
 COPY --from=tools /usr/local/bin/restic /usr/local/bin/rclone /usr/local/bin/
 COPY app /app
+# Symbol im Unraid-Docker-Tab
+LABEL net.unraid.docker.icon="https://raw.githubusercontent.com/alexanderschubert/unraid-backup/main/assets/logo/icon-256.png" \
+      net.unraid.docker.webui="http://[IP]:[PORT:8787]/"
 ENV UB_CONFIG_DIR=/config UB_DEST=/backups UB_PORT=8787 PYTHONUNBUFFERED=1
 EXPOSE 8787
 VOLUME ["/config"]

@@ -4,6 +4,14 @@
 
 Komplett-Backup und Wiederherstellung für Unraid mit moderner Web-GUI – auch als bootbares Rescue-System für Ventoy/USB.
 
+- Verschlüsselte, versionierte und deduplizierte Backups ([restic](https://restic.net)) auf Ordner/USB, SMB, NFS, SFTP oder S3
+- Zeitplan und Ziele je Quelle, Docker-Container und VM
+- Datenbank-Dumps für PostgreSQL, MariaDB/MySQL und auf Wunsch SQLite
+- Wiederherstellung in vier Schritten, bis zur einzelnen Datei
+- Benachrichtigungen, Ping-Überwachung und automatischer Restore-Test
+
+[Installation](#zwei-betriebsarten) · [Wiederherstellen](#wiederherstellen) · [Entwicklung](docs/ENTWICKLUNG.md)
+
 ## Was wird gesichert?
 
 | Quelle | Inhalt | Standard |
@@ -45,15 +53,33 @@ Liegt dort schon eines (z. B. nach einer Neuinstallation), wird es weiterverwend
 
 Geplant: OneDrive, Google Drive (siehe `docs/RESTIC.md`).
 
+## Oberfläche
+
+- **Übersicht:** Zustand, Speicherplatz und nächster Lauf; jede Quelle, jeder Container und jede VM mit Schalter,
+  Zeitplan, Zielen und **letzter Sicherung**. Mit *Mehrere bearbeiten* änderst du viele Zeilen auf einmal.
+  Die Plugins stehen darunter; sie werden mit der Unraid-Konfiguration gesichert.
+- **Sichern:** gezielt auswählen, was jetzt gesichert wird, je Container bzw. VM.
+- **Container und VMs beim Backup:** Gestoppt (und gedumpt) werden nur die, deren Ordner im Lauf enthalten sind.
+  Danach werden sie wieder gestartet, auch nach Abbruch oder Fehler.
+- **Symbole** der Container und Plugins, hell/dunkel, einklappbare Seitenleiste.
+
+## Wiederherstellen
+
+Der Assistent führt durch vier Schritte: **Was** → **welche Version** → **welche Dateien** → **wohin**.
+
+- Bei Appdata und VMs steht an jeder Version, welche Container bzw. VMs darin gesichert sind.
+- Alles zurückholen oder im Backup blättern und einzelne Dateien und Ordner anhaken.
+- Ziel ist der ursprüngliche Ort oder ein anderer Ordner. Vorhandenes wird wahlweise umbenannt (`.pre-restore-…`,
+  empfohlen), überschrieben, nur bei Änderungen ersetzt oder nicht angefasst.
+- Datenbank-Dumps werden einzeln in den laufenden Container eingespielt.
+
 ## Weitere Funktionen
 
 - **Benachrichtigungen:** ntfy, Gotify, Telegram, Discord, Webhook oder E-Mail (SMTP) – bei Erfolg und/oder Fehler,
   mit Testknopf. Einstellbar unter *Einstellungen → Benachrichtigungen*.
-- **Einzelne Ordner wiederherstellen:** Bei jedem Backup lässt sich unter *Wiederherstellen* ein einzelner
-  Container-Ordner zurückholen. Ein vorhandener Ordner wird vorher in `<name>.pre-restore-…` umbenannt.
 - **Server-Steckbrief:** Mit jedem Backup entsteht `steckbrief.html` (druckbar): Netzwerk, Shares, Container mit
   Ports/Pfaden, VMs, Plugins, Lizenzdatei und – wenn `/var/local/emhttp` eingebunden ist – die Platten-Zuordnung
-  mit Seriennummern. Aufrufbar über den Knopf *Steckbrief* beim Backup.
+  mit Seriennummern.
 
 ## Restore-Test
 
@@ -106,29 +132,21 @@ wöchentlich für eine Windows-VM); „Nur manuell“ nimmt eine Quelle aus dem 
 Eine Dateikopie einer laufenden Datenbank ist oft unbrauchbar. Deshalb werden **PostgreSQL-** und **MariaDB/MySQL-Container**
 (erkannt am Image-Namen, auch `linuxserver/mariadb`, `postgis`, `pgvecto-rs` …) vor dem Backup per Dump gesichert
 (`pg_dumpall` bzw. `mariadb-dump --single-transaction`, im Container ausgeführt; Zugangsdaten aus dessen Umgebungsvariablen
-`POSTGRES_USER`, `MARIADB_ROOT_PASSWORD`/`MYSQL_ROOT_PASSWORD`). Die Dumps liegen im Backup unter `db/`, werden wie die Archive
-komprimiert, bei aktiver Verschlüsselung mit age verschlüsselt, per SHA-256 geprüft und im Manifest aufgeführt.
+`POSTGRES_USER`, `MARIADB_ROOT_PASSWORD`/`MYSQL_ROOT_PASSWORD`). Die Dumps liegen wie alles andere verschlüsselt im
+restic-Repository und sind im Manifest aufgeführt. Meldet ein MariaDB-Dump „Access denied“, passt das Passwort in der
+Container-Variable nicht zum tatsächlichen Root-Passwort.
 
 - Ein fehlgeschlagener Dump bricht das Backup nicht ab, wird aber als Warnung protokolliert und im Manifest vermerkt.
 - Optional (Einstellungen): **SQLite-Dateien** in Appdata (`.db`/`.sqlite`) werden per `sqlite3 .backup` gesichert.
-- Wiederherstellen → Backup wählen → *Datenbank-Dumps* → *Einspielen*. SQL-Dumps gehen in den laufenden Container
+- *Wiederherstellen* → *Datenbank-Dumps* → Version wählen → *Einspielen*. SQL-Dumps gehen in den laufenden Container
   (am besten eine frische, leere Datenbank), SQLite-Dateien ersetzen das Original (das als `.pre-restore-…` bleibt).
-- Ohne dieses Programm: `zstd -dc x.postgres.sql.zst | docker exec -i <container> psql -U postgres` (bei `.age` zuerst `age -d -i schluessel.txt`).
 - Nicht abgedeckt: MongoDB, Redis (Container ggf. stoppen lassen).
 
-## Verschlüsselung
+## Alte Archive (Altformat)
 
-Optional werden alle Archive mit [age](https://age-encryption.org) verschlüsselt (X25519 + ChaCha20-Poly1305,
-authentifiziert – Manipulationen werden erkannt). Einrichtung unter *Einstellungen → Verschlüsselung*:
-
-- Das Schlüsselpaar wird einmalig erzeugt. **Nur der öffentliche Schlüssel liegt auf dem Server** – wer den
-  Server oder das Backup-Medium stiehlt, kann die Backups nicht lesen. Der **private Schlüssel** wird dir einmal
-  angezeigt und muss sicher aufbewahrt werden (Passwortmanager, Ausdruck, separater Stick).
-- Beim Wiederherstellen gibst du den privaten Schlüssel ein (Text oder Datei). Er wird nur kurz im RAM-Dateisystem
-  gehalten und danach gelöscht.
-- **Verlust des privaten Schlüssels = Datenverlust.** Es gibt keine Hintertür.
-- Ohne dieses Programm: `age -d -i schluessel.txt appdata.tar.zst.age | tar --zstd -xpf - -C /ziel`
-- Dateinamen, Inventar und Steckbrief bleiben lesbar; nur der Inhalt der Archive ist verschlüsselt.
+Frühere Versionen haben `tar.zst`-Archive geschrieben, optional mit [age](https://age-encryption.org) verschlüsselt.
+Sie lassen sich weiter wiederherstellen; verschlüsselte fragen dabei nach dem privaten Schlüssel. Ohne dieses Programm:
+`age -d -i schluessel.txt appdata.tar.zst.age | tar --zstd -xpf - -C /ziel`
 
 ## USB-Stick oder interne Boot-Platte
 
@@ -184,7 +202,7 @@ sh /pfad/zum/ventoy-stick/app/run-rescue.sh
 2. Vom Rescue-Stick booten, im Browser öffnen.
 3. **Einstellungen → Backup-Ziele**: dein Ziel anlegen (Freigabe, SFTP, S3 oder eingebundene Platte), „Verbindung testen“. Liegt dort ein Repository mit anderem Passwort (das ist nach einer Neuinstallation immer so), trägst du das **Backup-Passwort oder den Notfallschlüssel** ein. Das Rescue-System enthält restic und rclone.
 4. **Laufwerke**: den neuen Unraid-Stick (Label `UNRAID`) einbinden.
-5. **Wiederherstellen**: Backup wählen → „Unraid-Stick“ → Ziel = eingebundener Stick (`/mnt/ub/<name>`), *Nur Konfiguration*. (Ältere Archive erscheinen als „Altformat“ und lassen sich genauso zurückspielen.)
+5. **Wiederherstellen**: „Unraid-Boot“ → Version → *Nur Konfiguration* → anderer Ordner = eingebundener Stick (`/mnt/ub/<name>`). (Ältere Archive findest du dort unter „Backups im alten Format“.)
 6. Mit dem neuen Stick Unraid starten, Array starten.
 7. Appdata/VMs zurückspielen (Container-Modus von hier aus) und Container über
    *Apps → Previous Apps* neu installieren.
@@ -206,7 +224,5 @@ Nur Python-Standardbibliothek, Frontend ohne externe Abhängigkeiten (läuft off
 
 ## Bekannte Grenzen
 
-- Vollbackups als Archive (keine Inkremente/Deduplizierung). Für sehr große Appdata ist das teuer –
-  ein Rsync-/Restic-Backend wäre der nächste Ausbau.
 - `docker.img` und VM-Disks sind nur konsistent, wenn Docker/VMs ruhen (Option „VMs herunterfahren“).
 - Zeitplan läuft nur, solange der Container läuft.

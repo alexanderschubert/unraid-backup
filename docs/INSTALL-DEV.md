@@ -43,6 +43,11 @@ unraid-backup-dev* wählen und *Apply*.
 
 Öffnen: `http://<Unraid-IP>:8788`.
 
+**Symbol im Docker-Tab:** Die Vorlagen verweisen auf das Logo im Repository. Bei einem schon angelegten Container unter
+*Docker → Container → Edit → Advanced View → Icon URL* eintragen:
+`https://raw.githubusercontent.com/alexanderschubert/unraid-backup/main/assets/logo/icon-256.png`
+Unraid lädt das Bild ohne Anmeldung; es erscheint erst, wenn das Repository öffentlich ist.
+
 ## 3. Was du testen solltest
 
 1. Einrichtungsassistent: Notfallschlüssel erzeugen und sichern, Ziel anlegen (am besten ein **anderes Gerät**), Auswahl.
@@ -51,7 +56,7 @@ unraid-backup-dev* wählen und *Apply*.
 4. Mit Datenbank-Containern: *Protokoll* prüfen, ob die Dumps erstellt wurden.
 
 Die normale Version und deine Daten werden dabei nicht verändert. „Container vor Backup stoppen“ ist standardmäßig an –
-das stoppt beim Backup kurz alle laufenden Container (außer dem Backup-Container selbst); zum ersten Testen in den Einstellungen abschalten.
+das stoppt beim Backup kurz die Container, deren Daten gesichert werden; zum ersten Testen in den Einstellungen abschalten.
 
 ## 4. Aktualisieren
 
