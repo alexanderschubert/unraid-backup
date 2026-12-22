@@ -328,3 +328,6 @@ select.sm{padding:6px 10px;font-size:13px;width:100%}
 /* Läuft ein Auftrag, rücken die schwebenden Leisten über die Fortschrittsanzeige */
 body:has(.jobbar:not(.hidden)) .bulkbar,body:has(.jobbar:not(.hidden)) .sumcard{bottom:150px}
 .bulkbar select{width:auto;min-width:190px}
+.chips.names{margin-top:6px}.chips.names .chip{display:inline-flex;align-items:center;gap:6px;padding:2px 9px;font-size:12.5px}
+.chips.names .chip img{width:15px;height:15px;object-fit:contain}
+.nameslot{font-size:12.5px;min-width:0}
