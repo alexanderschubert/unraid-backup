@@ -105,6 +105,30 @@ function renderFoot() {
         h("button", { class: t === v ? "on" : "", title: label, "aria-label": label, onclick: () => setTheme(v) }, icon(ic)))));
 }
 
+const MANIFESTS = new Map();                 // Backup-Name -> Manifest (ein Lauf ändert sich nie)
+async function manifestOf(name) {
+  if (!MANIFESTS.has(name)) MANIFESTS.set(name, await get("backup?name=" + encodeURIComponent(name)));
+  return MANIFESTS.get(name);
+}
+// Gesicherte Ordner eines Elements als Container-/VM-Namen; unbekannte Ordner behalten ihren Ordnernamen
+function namesIn(m, id, src) {
+  const it = (m.items || []).find((i) => i.id === id);
+  const dirs = (it && (it.include || it.dirs)) || [];
+  const cat = (id === "appdata" ? src.containers : id === "domains" ? src.vms : null) || [];
+  const have = new Set(dirs), used = new Set(), out = [];
+  for (const c of cat) {
+    const hit = (c.dirs || []).filter((d) => have.has(d));
+    if (hit.length) { hit.forEach((d) => used.add(d)); out.push({ name: c.name, icon: c.icon || "" }); }
+  }
+  for (const d of dirs) if (!used.has(d)) out.push({ name: d, icon: "" });
+  return out.sort((a, b) => a.name.localeCompare(b.name, "de", { sensitivity: "base" }));
+}
+function nameChips(list, max) {
+  const more = max && list.length > max ? list.length - max : 0;
+  return h("div", { class: "chips names", title: more ? list.map((x) => x.name).join(", ") : "" },
+    (more ? list.slice(0, max) : list).map((x) => h("span", { class: "chip" }, x.icon ? h("img", { src: x.icon, alt: "", loading: "lazy", referrerpolicy: "no-referrer", onerror: (e) => { e.target.remove(); } }) : null, x.name)),
+    more ? h("span", { class: "chip muted" }, `+${more} weitere`) : null);
+}
 const RW = { step: 0, item: null, run: null, mode: "all", picks: new Set(), dir: "", dest: "orig", target: "", conflict: "rename", legacy: false, showAll: false, tsel: "", m: null, mName: null };
 const S = { bulk: null, last: null, status: null, config: null, route: "dashboard", job: null, logNext: 0, logLines: [], jobOpen: false, dismissed: null, sel: null };
 
@@ -307,10 +331,7 @@ const PAGES = {
         stat("Gespeicherte Backups", String(st.backups), d.share ? `auf ${d.share}` : "im Ziel " + d.path, null, "stack"),
         stat("Speicherplatz im Ziel", fmtBytes(d.free) + " frei", `von ${fmtBytes(d.total)}`, h("div", { class: "bar" }, h("i", { style: `width:${used}%` })), "hdd"),
         stat("Zeitplan", st.schedule_enabled && st.next_run ? fmtDate(st.next_run) : "Aus", st.schedule_enabled ? "nächster Lauf" : "Automatische Backups sind deaktiviert", null, "gear")),
-      pv ? sourcesView(pv, cfgNow, st) : null,
-      h("div", { class: "card", style: "margin-top:18px" }, h("h2", {}, `Plugins (${inv.plugins.length})`),
-        h("div", { class: "chips" }, inv.plugins.map((n) => h("span", { class: "chip", style: "gap:8px;align-items:center" },
-          h("span", { class: "ava sm" }, (inv.plugin_icons || {})[n] ? h("img", { src: inv.plugin_icons[n], alt: "", loading: "lazy", referrerpolicy: "no-referrer", onerror: (e) => { e.target.remove(); } }) : null, n.slice(0, 1).toUpperCase()), n)), inv.plugins.length ? null : h("span", { class: "muted" }, "nichts gefunden"))));
+      pv ? sourcesView(pv, cfgNow, st, inv) : null);
   },
 
   async backup() {
@@ -513,7 +534,8 @@ const PAGES = {
   async restore() {
     if (RW.legacy) return PAGES.restoreLegacy();
     if (!RW.item && RW.step) RW.step = 0;
-    const [all, items, cfg] = await Promise.all([get("backups"), get("items"), get("config")]);
+    const [all, items, cfg, src] = await Promise.all([get("backups"), get("items"), get("config"),
+      get("sources").catch(() => ({ containers: [], vms: [] }))]);
     const rs = all.filter((b) => b.engine === "restic");
     const legacy = all.filter((b) => b.engine !== "restic");
     const lab = new Map(items.map((i) => [i.id, i]));
@@ -535,17 +557,29 @@ const PAGES = {
             "Lege unter „Einstellungen“ ein Backup-Ziel an – auch ein Ziel, auf dem schon Backups liegen.")));
     }
     const body = h("div", {});
+    const named = (id) => id === "appdata" || id === "domains";
+    const slots = [];                                   // [Element, Backup-Name, Quelle, max] – Namen werden nachgeladen
+    const namesSlot = (run, id, max) => { const el = h("div", { class: "nameslot muted" }, "…"); slots.push([el, run, id, max]); return el; };
+    const fillNames = async () => {
+      for (const [el, run, id, max] of slots) {          // nacheinander, damit das Ziel nicht überrannt wird
+        if (!el.isConnected) return;
+        try {
+          const list = namesIn(await manifestOf(run), id, src);
+          el.replaceChildren(list.length ? nameChips(list, max) : "keine Ordner");
+        } catch (e) { el.replaceChildren("Inhalt nicht lesbar"); }
+      }
+    };
     const put = (...k) => body.append(...k.flat(2).filter((x) => x != null && x !== false));
 
     /* Schritt 1: Was */
     if (RW.step === 0) {
       const ids = new Map();
-      for (const b of rs) for (const i of b.items) { const e = ids.get(i.id) || { n: 0, last: "" }; e.n++; if (b.created > e.last) e.last = b.created; ids.set(i.id, e); }
+      for (const b of rs) for (const i of b.items) { const e = ids.get(i.id) || { n: 0, last: "", run: "" }; e.n++; if (b.created > e.last) { e.last = b.created; e.run = b.name; } ids.set(i.id, e); }
       const order = ["flash", "appdata", "domains", "libvirt"];
       const keys = [...ids.keys()].sort((a, b) => (order.indexOf(a) + 99) % 99 - (order.indexOf(b) + 99) % 99 || a.localeCompare(b));
       const tile = (id, title, sub, meta, ic) => h("button", { class: "rcard" + (RW.item === id ? " on" : ""), onclick: () => {
         if (RW.item !== id) Object.assign(RW, { item: id, run: null, picks: new Set(), dir: "", mode: id === "flash" ? "config" : "all", dest: "orig", target: "", m: null });
-        go(1); } }, h("span", { class: "ri" }, icon(ic)), h("b", {}, title), h("span", { class: "muted" }, sub), h("span", { class: "muted", style: "font-size:12.5px" }, meta));
+        go(1); } }, h("span", { class: "ri" }, icon(ic)), h("b", {}, title), h("span", { class: "muted" }, sub), h("span", { class: "muted", style: "font-size:12.5px" }, meta), named(id) ? namesSlot(ids.get(id).run, id, 5) : null);
       put(h("h2", {}, "Was möchtest du zurückholen?"),
         h("div", { class: "rgrid" },
           keys.map((id) => tile(id, nameOf(id), (lab.get(id) || {}).hint || "", `${ids.get(id).n} Version${ids.get(id).n === 1 ? "" : "en"} · zuletzt ${fmtAgo(ids.get(id).last)}`, id === "flash" ? "shield" : id === "domains" || id === "libvirt" ? "stack" : "save")),
@@ -563,7 +597,8 @@ const PAGES = {
           h("option", { value: "" }, "Alle Ziele"), targets.map((t) => h("option", { value: t, selected: RW.tsel === t }, t))) : null),
         mine.length ? h("div", { class: "card list" }, shown.map((b, ix) => h("div", { class: "ver", onclick: () => { RW.run = b.name; RW.m = null; RW.picks = new Set(); RW.dir = ""; go(2); } },
           h("div", {}, h("b", {}, fmtDate(b.created)), ix === 0 && !RW.tsel ? h("span", { class: "pill ok", style: "margin-left:8px" }, "neueste") : null,
-            h("div", { class: "muted" }, `${fmtAgo(b.created)} · ${b.host} · Unraid ${b.unraid_version || "?"}`)),
+            h("div", { class: "muted" }, `${fmtAgo(b.created)} · ${b.host} · Unraid ${b.unraid_version || "?"}`),
+            named(RW.item) ? namesSlot(b.name, RW.item, 8) : isDb ? null : h("div", { class: "muted" }, nameOf(RW.item))),
           h("div", { class: "chips" }, h("span", { class: "chip" }, b.target_name), b.plan && b.plan !== "manual" ? h("span", { class: "chip" }, "Plan: " + b.plan) : b.plan === "manual" ? h("span", { class: "chip" }, "manuell") : null),
           h("div", { class: "muted", style: "text-align:right" }, b.size ? fmtBytes(b.size) : ""))))
           : h("div", { class: "card muted" }, "Keine Version gefunden."),
@@ -573,7 +608,7 @@ const PAGES = {
 
     /* Schritt 3: Dateien (bzw. Datenbank-Dump) */
     if (RW.step === 2) {
-      if (!RW.m || RW.mName !== RW.run) { RW.m = await get("backup?name=" + encodeURIComponent(RW.run)); RW.mName = RW.run; }
+      if (!RW.m || RW.mName !== RW.run) { RW.m = await manifestOf(RW.run); RW.mName = RW.run; }
       const m = RW.m;
       if (isDb) {
         const dbs = m.databases || [];
@@ -616,7 +651,10 @@ const PAGES = {
               RW.picks.size ? h("div", { class: "chips", style: "margin-top:10px" }, [...RW.picks].map((p) => h("span", { class: "chip" }, p, h("a", { style: "margin-left:8px;cursor:pointer", title: "Entfernen", onclick: () => { RW.picks.delete(p); render(); } }, "×")))) : h("p", { class: "muted" }, "Noch nichts ausgewählt.")].filter((x) => x != null));
           }
           const ok = RW.mode !== "some" || RW.picks.size > 0;
-          put(h("h2", {}, `Was von „${nameOf(RW.item)}“?`), radios, area,
+          const inside = named(RW.item) ? namesIn(m, RW.item, src) : [];
+          put(h("h2", {}, `Was von „${nameOf(RW.item)}“?`),
+            inside.length ? h("div", { style: "margin-bottom:14px" }, h("div", { class: "muted", style: "margin-bottom:6px" }, "In dieser Version gesichert:"), nameChips(inside)) : null,
+            radios, area,
             h("div", { class: "row", style: "margin-top:16px" }, h("button", { class: "btn", onclick: () => go(1) }, "Zurück"), h("span", { class: "spacer" }),
               h("button", { class: "btn primary", disabled: !ok, onclick: () => { if (!RW.target) RW.target = ""; go(3); } }, "Weiter")));
         }
@@ -625,7 +663,7 @@ const PAGES = {
 
     /* Schritt 4: Wohin */
     if (RW.step === 3 && !isDb) {
-      if (!RW.m || RW.mName !== RW.run) { RW.m = await get("backup?name=" + encodeURIComponent(RW.run)); RW.mName = RW.run; }
+      if (!RW.m || RW.mName !== RW.run) { RW.m = await manifestOf(RW.run); RW.mName = RW.run; }
       const it = RW.m.items.find((i) => i.id === RW.item);
       const FLASH = { config: ["./config", "./extra"], syslinux: ["./config", "./extra", "./syslinux"], all: [] };
       const only = RW.item === "flash" && RW.mode !== "some" ? FLASH[RW.mode] : RW.mode === "some" ? [...RW.picks].map((p) => "./" + p) : [];
@@ -652,6 +690,7 @@ const PAGES = {
         warn ? h("div", { class: "notice warn" }, warn) : null,
         h("div", { class: "card", style: "margin-top:16px;background:var(--panel2);box-shadow:none" }, h("h3", { style: "margin-top:0" }, "Zusammenfassung"),
           h("div", { class: "sumgrid" }, h("span", { class: "muted" }, "Was"), h("span", {}, nameOf(RW.item) + " – " + what),
+            named(RW.item) ? [h("span", { class: "muted" }, "Enthält"), h("span", {}, namesIn(RW.m, RW.item, src).map((x) => x.name).join(", "))] : null,
             h("span", { class: "muted" }, "Version"), h("span", {}, fmtDate(run("created")) + " · " + (run("target_name") || "")),
             h("span", { class: "muted" }, "Ziel"), tcode,
             h("span", { class: "muted" }, "Konflikte"), h("span", {}, CONF.find((c) => c[0] === RW.conflict)[1]))));
@@ -664,6 +703,7 @@ const PAGES = {
       chk();
       put(h("div", { class: "row", style: "margin-top:16px" }, h("button", { class: "btn", onclick: () => go(2) }, "Zurück"), h("span", { class: "spacer" }), go2));
     }
+    setTimeout(fillNames);                               // erst wenn die Seite eingehängt ist
     return h("div", {}, head, stepper, h("div", { class: "card rbody" }, body));
   },
 
@@ -1220,7 +1260,7 @@ async function savePlans(patch) {
   S.status = await get("status");
   render();
 }
-function sourcesView(pv, cfg, st) {
+function sourcesView(pv, cfg, st, inv) {
   const targets = cfg.targets || [], scheds = pv.schedules;
   const plans = JSON.parse(JSON.stringify(cfg.plans || {}));
   const off = new Set(cfg.sources_off || []);
@@ -1312,6 +1352,21 @@ function sourcesView(pv, cfg, st) {
   const sys = pv.items.filter((r) => r.exists || r.enabled).map((r) => row(r));
   const conts = pv.containers.filter((r) => !r.no_data || r.kind === "rest" && r.dirs.length).map((r) => row(r, r.kind === "rest"));
   const vms = pv.vms.filter((r) => !r.no_data).map((r) => row(r, r.kind === "rest"));
+  // Plugins liegen auf dem Boot-Medium: sie folgen der Quelle „flash“ (Zeitplan, Ziele, letzte Sicherung)
+  const flash = pv.items.find((r) => r.item === "flash");
+  const plugins = ((inv && inv.plugins) || []).map((n) => {
+    const on = !!(flash && flash.enabled), pic = (inv.plugin_icons || {})[n];
+    const last = h("small", { class: "last" });
+    if (flash) lastSlots.push([flash, last]);
+    const tg = h("div", { class: "tg" + (on ? " on" : ""), title: "folgt der Unraid-Konfiguration" });
+    tg.style.opacity = ".4";
+    const sched = flash && (flash.schedule === "off" ? "Nur manuell" : (schedById.get(flash.schedule) || {}).name);
+    return h("div", { class: "item" + (on ? "" : " off") }, bulk ? h("span", {}) : tg,
+      h("div", { class: "nmw" }, h("span", { class: "ava" }, pic ? h("img", { src: pic, alt: "", loading: "lazy", referrerpolicy: "no-referrer", onerror: (e) => { e.target.remove(); } }) : null, n.slice(0, 1).toUpperCase()),
+        h("div", { class: "nm" }, h("b", {}, n), h("small", {}, "Teil der Unraid-Konfiguration"), last)),
+      h("span", { class: "muted" }, on ? sched || "" : "—"),
+      on ? h("span", { class: "chips" }, (flash.targets ? flash.targets.map((id) => (targets.find((t) => t.id === id) || { name: id }).name) : ["alle Ziele"]).map((x) => h("span", { class: "chip" }, x))) : h("span", {}));
+  });
   const scheduleSummary = h("div", { class: "muted", style: "margin:6px 2px 0;font-size:12.5px" }, "Zeitpläne: ", scheds.map((x) => `${x.name}: ${x.enabled ? schedText(x) : "aus"}${x.next ? " (nächster Lauf " + fmtDate(x.next) + ")" : ""}`).join(" · "), " – bearbeiten unter Einstellungen → Zeitpläne.");
   // letzte Sicherung je Zeile (aus den Snapshots; wird nachgeladen, damit ein langsames Ziel die Seite nicht aufhält)
   const newest = (a, b) => (!a ? b : !b ? a : a.time >= b.time ? a : b);
@@ -1361,6 +1416,7 @@ function sourcesView(pv, cfg, st) {
     pv.appdata ? h("div", { class: "sec-h" }, h("h2", { style: "margin:0;font-size:18px" }, `Docker-Container`), h("span", { class: "muted" }, "Appdata: ", h("b", {}, pv.appdata.enabled ? "aktiv" : "aus"))) : null,
     conts.length ? h("div", { class: "card list" }, conts) : pv.appdata ? h("div", { class: "card muted" }, "Keine Container mit Daten in appdata gefunden.") : null,
     vms.length ? section("Virtuelle Maschinen", null, vms) : null,
+    section(`Plugins (${plugins.length})`, "Werden mit der Unraid-Konfiguration gesichert", plugins),
     scheduleSummary, bulkBar);
 }
 
