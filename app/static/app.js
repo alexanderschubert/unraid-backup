@@ -106,7 +106,7 @@ function renderFoot() {
 }
 
 const RW = { step: 0, item: null, run: null, mode: "all", picks: new Set(), dir: "", dest: "orig", target: "", conflict: "rename", legacy: false, showAll: false, tsel: "", m: null, mName: null };
-const S = { status: null, config: null, route: "dashboard", job: null, logNext: 0, logLines: [], jobOpen: false, dismissed: null, sel: null };
+const S = { bulk: null, last: null, status: null, config: null, route: "dashboard", job: null, logNext: 0, logLines: [], jobOpen: false, dismissed: null, sel: null };
 
 const ROUTES = [
   ["dashboard", "Übersicht", "home"],
@@ -137,7 +137,7 @@ function leaveOk() {
   }
   S.dirty = null; return true;
 }
-function go(r) { if (!leaveOk()) return; S.route = r; location.hash = r; render(); }
+function go(r) { if (!leaveOk()) return; S.bulk = null; S.route = r; location.hash = r; render(); }
 window.addEventListener("beforeunload", (e) => { if (S.route === "settings" && S.dirty && S.dirty()) { e.preventDefault(); e.returnValue = ""; } });
 const SETUP_SKIP = "ub-setup-skipped";
 const needsSetup = () => !!S.status && S.status.mode !== "rescue" && !S.status.backups && !S.status.emergency_key
@@ -1227,7 +1227,7 @@ function sourcesView(pv, cfg, st) {
   const schedById = new Map(scheds.map((x) => [x.id, x]));
   const tChips = (r) => {
     const names = r.targets ? r.targets.map((id) => (targets.find((t) => t.id === id) || { name: id }).name) : ["alle Ziele"];
-    return h("button", { class: "chipbtn", title: "Ziele ändern", onclick: () => editTargetsOf(r) }, ...names.map((n) => h("span", { class: "chip" }, n)),
+    return h("button", { class: "chipbtn", title: "Ziele ändern", onclick: () => editTargets([r], r.label) }, ...names.map((n) => h("span", { class: "chip" }, n)),
       r.inherited ? h("span", { class: "muted", style: "font-size:11.5px" }, "übernommen") : null);
   };
   const schedSelect = (r) => {
@@ -1244,21 +1244,22 @@ function sourcesView(pv, cfg, st) {
       h("option", { value: "off", selected: (r.own || !canInherit) && r.schedule === "off" }, "Nur manuell"));
     return sel;
   };
-  const editTargetsOf = (r) => modal((box, close) => {
-    const canInherit = r.kind === "container" || r.kind === "vm";
-    let mode = r.targets ? "some" : "all", pick = new Set(r.targets || targets.map((t) => t.id));
+  const canInherit = (r) => r.kind === "container" || r.kind === "vm";
+  const editTargets = (rows, label) => modal((box, close) => {
+    const r = rows[0], one = rows.length === 1;
+    let mode = one && r.targets ? "some" : "all", pick = new Set((one && r.targets) || targets.map((t) => t.id));
     const list = h("div", { class: "chips", style: "margin:10px 0" }, targets.map((t) => h("label", { class: "chip", style: "cursor:pointer;gap:8px" },
-      h("input", { type: "checkbox", checked: pick.has(t.id), onchange: (e) => { e.target.checked ? pick.add(t.id) : pick.delete(t.id); mode = "some"; } }), t.name)));
-    box.append(h("h2", {}, "Ziele für " + r.label),
-      h("p", { class: "muted" }, "Wohin sollen die Backups dieser Quelle gehen?"),
+      h("input", { type: "checkbox", checked: pick.has(t.id), onchange: (e) => { e.target.checked ? pick.add(t.id) : pick.delete(t.id); mode = "some"; box.querySelectorAll("input[name=tm]")[1].checked = true; } }), t.name)));
+    box.append(h("h2", {}, "Ziele für " + label),
+      h("p", { class: "muted" }, "Wohin sollen die Backups gehen?"),
       h("label", { class: "switch" }, h("input", { type: "radio", name: "tm", checked: mode === "all", onchange: () => { mode = "all"; } }), h("div", {}, "Alle Ziele", h("small", {}, "auch später hinzugefügte"))),
       h("label", { class: "switch", style: "margin-top:10px" }, h("input", { type: "radio", name: "tm", checked: mode === "some", onchange: () => { mode = "some"; } }), h("div", {}, "Nur diese Ziele:")), list,
-      h("div", { class: "row" }, canInherit && r.own ? h("button", { class: "btn", onclick: () => { delete plans[r.key]; close(); guard(() => savePlans({ plans }))(); } }, "Übernehmen") : null,
+      h("div", { class: "row" }, one && canInherit(r) && r.own ? h("button", { class: "btn", onclick: () => { delete plans[r.key]; close(); guard(() => savePlans({ plans }))(); } }, "Übernehmen") : null,
         h("span", { class: "spacer" }), h("button", { class: "btn", onclick: close }, "Abbrechen"),
         h("button", { class: "btn primary", onclick: () => {
           const tg = mode === "all" ? null : [...pick];
           if (mode === "some" && !tg.length) return toast("Mindestens ein Ziel wählen", true);
-          plans[r.key] = { schedule: r.schedule, targets: tg };
+          for (const x of rows) plans[x.key] = { schedule: x.schedule, targets: tg };
           close(); guard(() => savePlans({ plans }))();
         } }, "Speichern")));
   });
@@ -1271,30 +1272,96 @@ function sourcesView(pv, cfg, st) {
       await savePlans({ items });
     }
   });
+  const bulk = S.bulk;                                     // null = normaler Modus, sonst Set der gewählten Zeilen
+  const picked = new Map();                                // key -> Zeile (nur wählbare, sichtbare Zeilen)
+  const lastSlots = [];
+  const barCount = h("b", {});
+  const syncBar = () => { barCount.textContent = `${bulk.size} ausgewählt`; bulkBar.querySelectorAll("[data-needs]").forEach((el) => { el.disabled = !bulk.size; }); };
+  const selected = () => [...bulk].map((k) => picked.get(k)).filter(Boolean);
+  const setEnabled = guard(async (on) => {
+    let items = cfg.items;
+    for (const r of selected()) {
+      if (canInherit(r)) { on ? off.delete(r.key) : off.add(r.key); }
+      else items = items.map((i) => (i.id === r.item ? Object.assign({}, i, { enabled: on }) : i));
+    }
+    await savePlans({ sources_off: [...off], items });
+  });
   const row = (r, locked) => {
     const state = r.state ? h("span", { class: "pill " + (r.state === "running" ? "ok" : ""), style: "margin-left:8px" }, r.state === "running" ? "läuft" : r.state === "exited" || r.state === "shut off" ? "aus" : r.state) : null;
     const tg = h("div", { class: "tg" + (r.enabled ? " on" : ""), title: locked ? "folgt der Quelle" : r.enabled ? "Ausschalten" : "Einschalten", onclick: locked ? null : toggleRow(r) });
     if (locked) tg.style.opacity = ".4";
+    let lead = tg;
+    if (bulk) {
+      if (locked) lead = h("span", {});
+      else {
+        picked.set(r.key, r);
+        lead = h("input", { type: "checkbox", class: "bulkcb", "aria-label": r.label + " auswählen", checked: bulk.has(r.key),
+          onchange: (e) => { e.target.checked ? bulk.add(r.key) : bulk.delete(r.key); syncBar(); } });
+      }
+    }
+    const last = h("small", { class: "last" });
+    lastSlots.push([r, last]);
     const ava = r.kind === "container" || r.kind === "vm" ? h("span", { class: "ava" + (r.kind === "vm" ? " vm" : "") }, r.icon ? h("img", { src: r.icon, alt: "", loading: "lazy", referrerpolicy: "no-referrer",
       onerror: (e) => { e.target.remove(); } }) : null, (r.label || "?").slice(0, 1).toUpperCase()) : null;
-    return h("div", { class: "item" + (r.enabled ? "" : " off") }, tg,
-      h("div", { class: "nmw" }, ava, h("div", { class: "nm" }, h("b", {}, r.label), state, h("small", {}, [r.sub, r.size != null && r.dirs ? fmtBytes(r.size) : "", r.no_data ? "keine eigenen Daten in appdata" : "", (r.other && r.other.length) ? "weitere Daten nicht enthalten: " + r.other.join(", ") : ""].filter(Boolean).join(" · ")))),
+    return h("div", { class: "item" + (r.enabled ? "" : " off") }, lead,
+      h("div", { class: "nmw" }, ava, h("div", { class: "nm" }, h("b", {}, r.label), state, h("small", {}, [r.sub, r.size != null && r.dirs ? fmtBytes(r.size) : "", r.no_data ? "keine eigenen Daten in appdata" : "", (r.other && r.other.length) ? "weitere Daten nicht enthalten: " + r.other.join(", ") : ""].filter(Boolean).join(" · ")), last)),
       r.enabled ? schedSelect(r) : h("span", { class: "muted" }, "—"),
-      r.enabled ? tChips(r) : h("span", { class: "muted" }, ""),
-      h("span", {}));
+      r.enabled ? tChips(r) : h("span", { class: "muted" }, ""));
   };
   const section = (title, hint, rows, head) => rows.length ? h("div", {}, h("div", { class: "sec-h" }, h("h2", { style: "margin:0;font-size:18px" }, title), hint ? h("span", { class: "muted" }, hint) : null), h("div", { class: "card list" }, rows)) : null;
   const sys = pv.items.filter((r) => r.exists || r.enabled).map((r) => row(r));
   const conts = pv.containers.filter((r) => !r.no_data || r.kind === "rest" && r.dirs.length).map((r) => row(r, r.kind === "rest"));
   const vms = pv.vms.filter((r) => !r.no_data).map((r) => row(r, r.kind === "rest"));
-  const folders = [];
   const scheduleSummary = h("div", { class: "muted", style: "margin:6px 2px 0;font-size:12.5px" }, "Zeitpläne: ", scheds.map((x) => `${x.name}: ${x.enabled ? schedText(x) : "aus"}${x.next ? " (nächster Lauf " + fmtDate(x.next) + ")" : ""}`).join(" · "), " – bearbeiten unter Einstellungen → Zeitpläne.");
+  // letzte Sicherung je Zeile (aus den Snapshots; wird nachgeladen, damit ein langsames Ziel die Seite nicht aufhält)
+  const newest = (a, b) => (!a ? b : !b ? a : a.time >= b.time ? a : b);
+  const lastOf = (l, r) => {
+    if (r.kind === "item") return Object.entries(l.dirs).filter(([k]) => k.startsWith(r.item + "/")).reduce((m, [, v]) => newest(m, v), l.full[r.item]);
+    const per = (r.dirs || []).map((d) => newest(l.full[r.item], l.dirs[r.item + "/" + d]));
+    return per.length && per.every(Boolean) ? per.reduce((a, b) => (a.time <= b.time ? a : b)) : null;       // ältester Stand zählt
+  };
+  const fillLast = (l) => lastSlots.forEach(([r, el]) => {
+    if (!(r.dirs ? r.dirs.length : true)) return;
+    const v = lastOf(l, r);
+    el.textContent = v ? `Zuletzt gesichert ${fmtAgo(v.time)} · ${v.target}` : Object.keys(l.errors || {}).length ? "Letzte Sicherung unbekannt (Ziel nicht erreichbar)" : "Noch nie gesichert";
+    el.title = v ? fmtDate(v.time) : "";
+    el.classList.toggle("never", !v && r.enabled);
+  });
+  if (S.last) fillLast(S.last);
+  get("lastbackups").then((l) => { S.last = l; fillLast(l); }).catch(() => { /* Anzeige ist optional */ });
+
+  let bulkBar = null;
+  if (bulk) {
+    [...bulk].forEach((k) => { if (!picked.has(k)) bulk.delete(k); });
+    const needSel = (el) => { el.dataset.needs = "1"; return el; };
+    const schedBulk = needSel(h("select", { class: "sm", onchange: (e) => {
+      const v = e.target.value;
+      if (!v) return;
+      for (const r of selected()) {
+        if (v === "inherit") { if (canInherit(r)) delete plans[r.key]; }
+        else plans[r.key] = { schedule: v, targets: r.targets || null };
+      }
+      guard(() => savePlans({ plans }))();
+    } }, h("option", { value: "" }, "Zeitplan setzen …"), h("option", { value: "inherit" }, "Wie die Quelle"),
+      scheds.map((x) => h("option", { value: x.id }, x.name + (x.enabled ? "" : " (aus)"))), h("option", { value: "off" }, "Nur manuell")));
+    bulkBar = h("div", { class: "card bulkbar" }, barCount,
+      h("button", { class: "btn sm", onclick: () => { picked.forEach((_, k) => bulk.add(k)); render(); } }, "Alle"),
+      h("button", { class: "btn sm", onclick: () => { bulk.clear(); render(); } }, "Keine"),
+      h("span", { class: "spacer" }), schedBulk,
+      needSel(h("button", { class: "btn sm", onclick: () => editTargets(selected(), `${bulk.size} Quellen`) }, "Ziele …")),
+      needSel(h("button", { class: "btn sm", onclick: () => setEnabled(true) }, "Einschalten")),
+      needSel(h("button", { class: "btn sm", onclick: () => setEnabled(false) }, "Ausschalten")),
+      h("button", { class: "btn sm primary", onclick: () => { S.bulk = null; render(); } }, "Fertig"));
+    syncBar();
+  }
   return h("div", {},
+    bulk ? null : h("div", { class: "row", style: "justify-content:flex-end;margin-top:14px" },
+      h("button", { class: "btn sm", onclick: () => { S.bulk = new Set(); render(); } }, "Mehrere bearbeiten")),
     section("System", "Das Wichtigste für eine Neuinstallation", sys),
     pv.appdata ? h("div", { class: "sec-h" }, h("h2", { style: "margin:0;font-size:18px" }, `Docker-Container`), h("span", { class: "muted" }, "Appdata: ", h("b", {}, pv.appdata.enabled ? "aktiv" : "aus"))) : null,
     conts.length ? h("div", { class: "card list" }, conts) : pv.appdata ? h("div", { class: "card muted" }, "Keine Container mit Daten in appdata gefunden.") : null,
     vms.length ? section("Virtuelle Maschinen", null, vms) : null,
-    scheduleSummary);
+    scheduleSummary, bulkBar);
 }
 
 /* ---------------------------------------------------------------- Protokoll */
