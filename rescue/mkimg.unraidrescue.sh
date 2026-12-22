@@ -1,7 +1,7 @@
 profile_unraidrescue() {
 	profile_standard
 	profile_abbrev="ubrescue"
-	title="Unraid Backup Rescue"
+	title="Unraid Backup Manager Rescue"
 	desc="Bootbares Rettungssystem: Unraid-Backups per Web-GUI wiederherstellen."
 	arch="x86_64"
 	kernel_flavors="lts"

@@ -1,16 +1,16 @@
 <?xml version="1.0"?>
 <Container version="2">
-  <Name>unraid-backup-dev</Name>
-  <Repository>ghcr.io/alexanderschubert/unraid-backup:dev</Repository>
+  <Name>unraid-backup-manager-dev</Name>
+  <Repository>ghcr.io/alexanderschubert/unraid-backup-manager:dev</Repository>
   <Registry/>
   <Network>bridge</Network>
   <Privileged>false</Privileged>
   <ExtraParams>--cap-add=SYS_ADMIN</ExtraParams>
   <Support/>
-  <Overview>TESTVERSION (:dev) von Unraid Backup – läuft neben der normalen Version auf Port 8788 mit eigenem Einstellungsordner.</Overview>
+  <Overview>TESTVERSION (:dev) von Unraid Backup Manager – läuft neben der normalen Version auf Port 8788 mit eigenem Einstellungsordner.</Overview>
   <Category>Backup: Tools:</Category>
   <WebUI>http://[IP]:[PORT:8788]/</WebUI>
-  <Icon>https://raw.githubusercontent.com/alexanderschubert/unraid-backup/main/assets/logo/icon-256.png</Icon>
+  <Icon>https://raw.githubusercontent.com/alexanderschubert/unraid-backup-manager/main/assets/logo/icon-256.png</Icon>
   <Config Name="WebUI-Port" Target="8787" Default="8788" Mode="tcp" Description="Testversion läuft neben der normalen auf einem eigenen Port" Type="Port" Display="always" Required="true">8788</Config>
   <Config Name="Unraid-Stick" Target="/boot" Default="/boot" Mode="ro" Description="Unraid-Stick (zum Testen schreibgeschützt; für eine echte Wiederherstellung auf rw stellen)" Type="Path" Display="always" Required="true">/boot</Config>
   <Config Name="Plugin-Icons" Target="/usr/local/emhttp/plugins" Default="/usr/local/emhttp/plugins" Mode="ro" Description="Nur lesend: damit die Plugins in der Übersicht ihr Icon zeigen (optional)" Type="Path" Display="advanced" Required="false">/usr/local/emhttp/plugins</Config>

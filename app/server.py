@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unraid Backup – Webserver (nur Standardbibliothek)."""
+"""Unraid Backup Manager – Webserver (nur Standardbibliothek)."""
 import json
 import mimetypes
 import os
@@ -703,7 +703,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise RuntimeError("Schlüsselerzeugung fehlgeschlagen")
             # Der private Schlüssel wird NICHT gespeichert, nur einmal zurückgegeben.
             return self._send(200, {"public": pub.group(1), "private": priv.group(1),
-                                    "file": "# Unraid Backup Wiederherstellungsschlüssel – SICHER AUFBEWAHREN!\n"
+                                    "file": "# Unraid Backup Manager Wiederherstellungsschlüssel – SICHER AUFBEWAHREN!\n"
                                             "# public key: %s\n%s\n" % (pub.group(1), priv.group(1))})
         if path == "notify/test" and method == "POST":
             stored = {t["id"]: t for t in raw["notify"].get("targets", [])}
@@ -718,7 +718,7 @@ class Handler(BaseHTTPRequestHandler):
                 targets.append(t)
             if not targets:
                 raise ValueError("Kein Ziel konfiguriert")
-            res = notify.send_all(targets, "🔔 Unraid Backup – Testnachricht",
+            res = notify.send_all(targets, "🔔 Unraid Backup Manager – Testnachricht",
                                   "Wenn du das liest, funktioniert die Benachrichtigung auf %s." % engine.hostname(), "ok")
             return self._send(200, {"results": [{"name": n, "error": e} for n, e in res]})
         if path == "monitor/test" and method == "POST":
@@ -730,7 +730,7 @@ class Handler(BaseHTTPRequestHandler):
             if not mon.get("url"):
                 raise ValueError("Keine Ping-URL eingetragen")
             try:
-                notify.ping(mon, "log", "Testping von Unraid Backup (%s)" % engine.hostname())
+                notify.ping(mon, "log", "Testping von Unraid Backup Manager (%s)" % engine.hostname())
             except Exception as e:  # noqa
                 raise ValueError("Ping fehlgeschlagen: %s" % e)
             return self._send(200, {"ok": True})
@@ -1074,7 +1074,7 @@ def target_status(t):
 def main():
     threading.Thread(target=scheduler_loop, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print("Unraid Backup läuft auf Port %d (Modus: %s, Config: %s)" % (PORT, MODE, CONFIG_DIR), flush=True)
+    print("Unraid Backup Manager läuft auf Port %d (Modus: %s, Config: %s)" % (PORT, MODE, CONFIG_DIR), flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

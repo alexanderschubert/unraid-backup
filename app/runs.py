@@ -255,7 +255,7 @@ def _abs_excludes(src, excludes):
     return out
 
 
-RESTORE_TXT = """Unraid Backup – Wiederherstellung ohne dieses Programm
+RESTORE_TXT = """Unraid Backup Manager – Wiederherstellung ohne dieses Programm
 =====================================================
 Erstellt: {created}   Server: {host}   Unraid: {version}
 
