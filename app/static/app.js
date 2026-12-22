@@ -1127,7 +1127,7 @@ const PAGES = {
         h("div", { class: "card" }, h("h2", {}, "Ziel & Verhalten"),
           h("div", { class: "field" }, h("label", { class: "f" }, "Läufe behalten je Ziel (0 = alle)"),
             h("input", { type: "number", min: 0, max: 365, value: c.retention, oninput: (e) => { c.retention = parseInt(e.target.value || "0", 10); } })),
-          sw("Container vor Backup stoppen", "Konsistente Datenbanken; Container werden danach wieder gestartet.", "stop_containers"),
+          sw("Container vor Backup stoppen", "Nur die Container, deren Daten gesichert werden. Sie werden danach wieder gestartet, auch nach Abbruch.", "stop_containers"),
           sw("VMs vor Backup herunterfahren", "Für konsistente VM-Disks. VMs werden danach wieder gestartet.", "stop_vms"),
           sw("Datenbanken als Dump sichern", "PostgreSQL- und MariaDB/MySQL-Container werden vor dem Backup per Dump gesichert (konsistent, auch bei laufendem Container).", "enabled", c.db_dumps),
           sw("SQLite-Dateien in Appdata mitsichern", "Sucht .db/.sqlite-Dateien und sichert sie per sqlite3-Backup. Kann bei großem Appdata (z. B. Plex) dauern.", "sqlite", c.db_dumps)),

@@ -258,15 +258,20 @@ def restore_dump(job, bdir, entry, keyfile, decomp_cmd, target=None):
         raise RuntimeError("Entschlüsseln/Entpacken fehlgeschlagen (Code %s)" % bad)
 
 
-def dump_to_repo(job, repo, run_tag, host, cfg_db, appdata):
-    """Wie dump_all, aber direkt in ein restic-Repository (restic verschlüsselt). -> Manifest-Einträge."""
+def dump_to_repo(job, repo, run_tag, host, cfg_db, appdata, only=None, sqlite_dirs=None):
+    """Wie dump_all, aber direkt in ein restic-Repository (restic verschlüsselt). -> Manifest-Einträge.
+    only: nur diese Datenbank-Container (None = alle). sqlite_dirs: nur hier nach SQLite suchen (None = appdata)."""
     import resticeng
     entries = []
     skip = set(cfg_db.get("skip") or [])
-    targets = find_containers(skip)
-    sqlite_files = find_sqlite(appdata) if cfg_db.get("sqlite") and os.path.isdir(appdata) else []
+    targets = [t for t in find_containers(skip) if only is None or t["name"] in only]
+    sqlite_files = []
+    if cfg_db.get("sqlite"):
+        for root in ([appdata] if sqlite_dirs is None else sqlite_dirs):
+            if os.path.isdir(root):
+                sqlite_files += find_sqlite(root)
     if not targets and not sqlite_files:
-        job.say("Keine Datenbank-Container gefunden – es werden keine Dumps erstellt.")
+        job.say("Keine Datenbank in der Auswahl – es werden keine Dumps erstellt.")
         return entries
     for t in targets:
         job.check()
