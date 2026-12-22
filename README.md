@@ -1,6 +1,6 @@
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/logo/horizontal-dunkel.png"><img src="assets/logo/horizontal-hell.png" alt="Unraid Backup" width="520"></picture></p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/logo/horizontal-dunkel.png"><img src="assets/logo/horizontal-hell.png" alt="Unraid Backup Manager" width="660"></picture></p>
 
-# Unraid Backup
+# Unraid Backup Manager
 
 Komplett-Backup und Wiederherstellung für Unraid mit moderner Web-GUI – auch als bootbares Rescue-System für Ventoy/USB.
 
@@ -161,7 +161,7 @@ Unraid unter *Einstellungen → Onboarding-Assistent* wieder auf die interne Boo
 
 ### 1. Docker-Container auf dem laufenden Unraid (tägliche Backups, Zeitplan)
 
-Das Image liegt in der GitHub-Registry: `ghcr.io/alexanderschubert/unraid-backup` (`:latest` = freigegebener Stand, `:dev` = Testversion).
+Das Image liegt in der GitHub-Registry: `ghcr.io/alexanderschubert/unraid-backup-manager` (`:latest` = freigegebener Stand, `:dev` = Testversion).
 Vorlage für Unraid: `docker/unraid-template.xml` (nach `/boot/config/plugins/dockerMan/templates-user/` kopieren, dann *Docker → Add Container*).
 Solange das Paket privat ist, ist vorher `docker login ghcr.io` nötig. Schritt für Schritt (auch für die Testversion): [docs/INSTALL-DEV.md](docs/INSTALL-DEV.md).
 

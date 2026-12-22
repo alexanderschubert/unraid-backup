@@ -1,5 +1,5 @@
 "use strict";
-/* Unraid Backup – Frontend (vanilla JS, keine externen Abhängigkeiten, läuft offline) */
+/* Unraid Backup Manager – Frontend (vanilla JS, keine externen Abhängigkeiten, läuft offline) */
 
 const $ = (s, r = document) => r.querySelector(s);
 // replaceChildren kennt weder Listen noch null – hier einmal für die ganze Oberfläche behoben
@@ -1462,7 +1462,7 @@ async function printEmergencySheet() {
   if (!root) { root = h("div", { id: "print-root" }); document.body.append(root); }
   const close = () => { root.replaceChildren(); document.body.classList.remove("printing"); };
   root.replaceChildren(h("div", { class: "print-back" }, h("div", { class: "print-sheet" },
-    h("h2", {}, `Unraid Backup – Notfallblatt für „${r.host}“`),
+    h("h2", {}, `Unraid Backup Manager – Notfallblatt für „${r.host}“`),
     h("p", { class: "muted" }, `Erstellt am ${new Date(r.date).toLocaleDateString("de-DE")}${r.unraid_version ? " · Unraid " + r.unraid_version : ""}. Sicher aufbewahren – nicht nur auf dem Server.`),
     h("h3", {}, "Notfallschlüssel"),
     r.key ? h("div", { class: "keybox" }, r.key) : h("div", { class: "notice warn" }, "Es wurde noch kein Notfallschlüssel erzeugt (Einstellungen → Verschlüsselung)."),
@@ -1487,7 +1487,7 @@ PAGES.setup = async () => {
   const nextBtn = (label, fn, disabled) => h("button", { class: "btn primary", disabled: !!disabled, onclick: guard(fn) }, label);
   const back = WIZ.step ? h("button", { class: "btn", onclick: () => next(WIZ.step - 1) }, "Zurück") : null;
   if (WIZ.step === 0) {
-    body.append(h("h1", {}, "Willkommen bei Unraid Backup"),
+    body.append(h("h1", {}, "Willkommen bei Unraid Backup Manager"),
       h("p", { class: "muted" }, "In wenigen Minuten ist dein Server geschützt – verschlüsselt, mit Versionen, auf ein oder mehrere Ziele. Dazu brauchst du: einen Ort für die Backups (NAS, Platte, SFTP, S3) und fünf Minuten."),
       S.status && S.status.auth
         ? h("div", { class: "notice info" }, "🔒 Die Oberfläche ist durch ein Passwort geschützt.")

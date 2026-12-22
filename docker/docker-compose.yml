@@ -1,13 +1,13 @@
 # Fertiges Image:  docker compose -f docker/docker-compose.yml up -d
 # Selbst bauen:    docker compose -f docker/docker-compose.yml up -d --build
-# Testversion:     UB_IMAGE=ghcr.io/alexanderschubert/unraid-backup:dev docker compose ... up -d
+# Testversion:     UB_IMAGE=ghcr.io/alexanderschubert/unraid-backup-manager:dev docker compose ... up -d
 services:
-  unraid-backup:
-    image: ${UB_IMAGE:-ghcr.io/alexanderschubert/unraid-backup:latest}
+  unraid-backup-manager:
+    image: ${UB_IMAGE:-ghcr.io/alexanderschubert/unraid-backup-manager:latest}
     build:
       context: ..
       dockerfile: docker/Dockerfile
-    container_name: unraid-backup
+    container_name: unraid-backup-manager
     restart: unless-stopped
     cap_add: [SYS_ADMIN]          # nötig, um SMB/NFS-Freigaben im Container einzubinden
     ports: ["8787:8787"]

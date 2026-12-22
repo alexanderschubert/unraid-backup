@@ -1,5 +1,5 @@
 #!/bin/sh
-# Baut das bootbare Rescue-ISO (Alpine Linux + Unraid Backup) mit Docker.
+# Baut das bootbare Rescue-ISO (Alpine Linux + Unraid Backup Manager) mit Docker.
 # Läuft auf jedem Rechner mit Docker (Linux/macOS/Windows-WSL). Dauer ca. 5–15 Min.
 # Ergebnis: rescue/out/alpine-ubrescue-*.iso  ->  einfach auf den Ventoy-Stick kopieren.
 set -e
