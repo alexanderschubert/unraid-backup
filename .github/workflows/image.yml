@@ -1,0 +1,104 @@
+# Image bauen, ausprobieren und veröffentlichen (GitHub Container Registry):
+#   ghcr.io/<konto>/unraid-backup:latest   Stand von main
+#   ghcr.io/<konto>/unraid-backup:dev      Stand von dev (zum Ausprobieren auf dem NAS)
+#   ghcr.io/<konto>/unraid-backup:1.2.3    Versions-Tag v1.2.3
+#   ghcr.io/<konto>/unraid-backup:sha-...  jeder einzelne Stand
+# Bei Pull Requests wird nur gebaut und geprüft, nichts veröffentlicht.
+name: Image
+
+on:
+  push:
+    branches: [main, dev]
+    tags: ['v*']
+    paths-ignore: ['**.md', 'docs/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Quelltext holen
+        uses: actions/checkout@v5
+
+      - name: Namen des Images festlegen
+        run: echo "BILD=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Tags und Beschriftungen bestimmen
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.BILD }}
+          flavor: |
+            latest=false
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=dev,enable=${{ github.ref == 'refs/heads/dev' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+
+      - name: Bauen
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: unraid-backup:probe
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Probelauf
+        run: |
+          fehler() { echo "::error::$1"; docker logs probe 2>&1 | tail -30; exit 1; }
+          mkdir -p "$RUNNER_TEMP/b" "$RUNNER_TEMP/c"
+          docker run -d --name probe -p 8787:8787 \
+            -v "$RUNNER_TEMP/b:/backups" -v "$RUNNER_TEMP/c:/config" unraid-backup:probe
+          for _ in $(seq 1 20); do curl -fsS http://localhost:8787/api/status >/dev/null 2>&1 && break; sleep 1; done
+          st="$(curl -fsS http://localhost:8787/api/status)" || fehler "Server antwortet nicht"
+          echo "$st" | head -c 600; echo
+          for t in zstd tar age sqlite3 restic rclone ssh-keyscan mount.cifs mount.nfs smbclient; do
+            docker exec probe sh -c "command -v $t" >/dev/null || fehler "Werkzeug fehlt: $t"
+          done
+          curl -fsS http://localhost:8787/ | grep -q 'Unraid Backup' || fehler "Oberfläche fehlt"
+          echo "Probelauf bestanden."
+
+      - name: restic-Tests im Image (festgelegte restic-Version)
+        run: |
+          docker run --rm -v "$PWD:/p:ro" --entrypoint sh unraid-backup:probe -c \
+            'cp -r /p /w && cd /w && python3 tests/test_restic.py && python3 tests/test_runs.py && python3 tests/test_remote.py'
+
+      - name: Probecontainer entfernen
+        if: always()
+        run: docker rm -f probe || true
+
+      - name: An der Registry anmelden
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Veröffentlichen
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha

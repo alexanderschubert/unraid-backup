@@ -2,11 +2,14 @@
 import json
 import smtplib
 import ssl
+import time
+import urllib.parse
 import urllib.request
 from email.message import EmailMessage
 
 TYPES = {
     "ntfy": "ntfy",
+    "gotify": "Gotify",
     "telegram": "Telegram",
     "discord": "Discord",
     "webhook": "Webhook (JSON)",
@@ -15,6 +18,7 @@ TYPES = {
 # Felder je Typ; Geheimnisse werden nie an die GUI zurückgegeben
 FIELDS = {
     "ntfy": ["url", "topic", "token"],
+    "gotify": ["url", "token"],
     "telegram": ["token", "chat_id"],
     "discord": ["url"],
     "webhook": ["url"],
@@ -46,6 +50,13 @@ def send(target, title, message, level="info"):
         prio = {"error": 4, "warn": 3}.get(level, 3)
         tags = {"error": ["x"], "warn": ["warning"], "ok": ["white_check_mark"]}.get(level, [])
         _post_json(base, {"topic": topic, "title": title, "message": message, "priority": prio, "tags": tags}, hdr)
+    elif t == "gotify":
+        base = target.get("url", "").strip().rstrip("/")
+        if not base or not target.get("token"):
+            raise ValueError("Gotify: Server-URL und App-Token nötig")
+        prio = {"error": 8, "warn": 5}.get(level, 3)
+        _post_json(base + "/message", {"title": title, "message": message, "priority": prio},
+                   {"X-Gotify-Key": target["token"]})
     elif t == "telegram":
         if not target.get("token") or not target.get("chat_id"):
             raise ValueError("Telegram: Bot-Token und Chat-ID nötig")
@@ -92,3 +103,50 @@ def send_all(targets, title, message, level="info"):
         except Exception as e:  # noqa
             out.append((t.get("name") or t.get("type"), str(e)))
     return out
+
+
+# --------------------------------------------------------------------------
+# Ping-Überwachung (Healthchecks.io, Uptime Kuma, einfache URL)
+# --------------------------------------------------------------------------
+MONITOR_TYPES = {"healthchecks": "Healthchecks.io (oder kompatibel)", "kuma": "Uptime Kuma (Push-Monitor)", "url": "Einfache URL (GET nach Erfolg)"}
+
+
+def _http(url, data=None, attempts=3):
+    if not url.startswith(("http://", "https://")):
+        raise ValueError("URL muss mit http:// oder https:// beginnen")
+    last = None
+    for i in range(attempts):
+        try:
+            req = urllib.request.Request(url, data=data, method="POST" if data is not None else "GET",
+                                         headers={"User-Agent": "unraid-backup", "Content-Type": "text/plain; charset=utf-8"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                r.read(256)
+            return
+        except Exception as e:  # noqa
+            last = e
+            time.sleep(1 + i)
+    raise last
+
+
+def ping(mon, event, message=""):
+    """event: start | success | fail | log. Wirft bei Fehlern (nach 3 Versuchen)."""
+    t = mon.get("type")
+    url = (mon.get("url") or "").strip()
+    if not url:
+        raise ValueError("Keine Ping-URL eingetragen")
+    msg = (message or "")[:900]
+    if t == "healthchecks":
+        base = url.rstrip("/")
+        path = {"start": "/start", "success": "", "fail": "/fail", "log": "/log"}[event]
+        _http(base + path, msg.encode("utf-8"))
+    elif t == "kuma":
+        if event == "start":
+            return                                  # Push-Monitore kennen kein "gestartet"
+        status = "down" if event == "fail" else "up"
+        sep = "&" if "?" in url else "?"
+        _http("%s%sstatus=%s&msg=%s" % (url, sep, status, urllib.parse.quote(msg or ("OK" if status == "up" else "Fehler"))))
+    elif t == "url":
+        if event in ("success", "log"):
+            _http(url)
+    else:
+        raise ValueError("Unbekannter Typ: %r" % t)

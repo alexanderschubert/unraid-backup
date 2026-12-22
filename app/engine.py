@@ -32,14 +32,46 @@ def env(name, default):
 
 
 BOOT = env("UB_BOOT", "/boot")
+EMHTTP = env("UB_EMHTTP", "/usr/local/emhttp/plugins")      # nur lesend; liefert die Plugin-Icons
 APPDATA = env("UB_APPDATA", "/mnt/user/appdata")
 SYSTEM = env("UB_SYSTEM", "/mnt/user/system")
 DOMAINS = env("UB_DOMAINS", "/mnt/user/domains")
 
 
+def boot_info(mounts_text=None):
+    """Was ist das Boot-Gerät von Unraid? USB-Stick (vfat) oder interne Boot-Platte (ab Unraid 7.3, ZFS).
+    Für das Backup ist nur wichtig, dass BOOT/config vorhanden ist; die Art bestimmt die Anleitung für die Wiederherstellung."""
+    best = (None, None, None)
+    try:
+        text = mounts_text if mounts_text is not None else open("/proc/mounts").read()
+        for line in text.splitlines():
+            p = line.split()
+            if len(p) < 3:
+                continue
+            mp = p[1].replace("\\040", " ")
+            if (BOOT == mp or BOOT.startswith(mp.rstrip("/") + "/")) and (best[0] is None or len(mp) >= len(best[0])):
+                best = (mp, p[0], p[2])
+    except OSError:
+        pass
+    _, dev, fstype = best
+    if fstype in ("vfat", "msdos", "exfat", "fuseblk"):
+        kind = "usb"
+    elif fstype == "zfs" or (dev or "").startswith("/dev/nvme"):
+        kind = "internal"
+    else:
+        kind = "unknown"
+    cfgdir = os.path.join(BOOT, "config")
+    keys = []
+    try:
+        keys = [f for f in os.listdir(cfgdir) if f.lower().endswith(".key")]
+    except OSError:
+        pass
+    return {"kind": kind, "fstype": fstype, "device": dev, "config": os.path.isdir(cfgdir), "license_key": bool(keys)}
+
+
 def default_items():
     return [
-        {"id": "flash", "label": "Unraid-Stick (Konfiguration, Lizenz, Plugins, Docker-Templates)",
+        {"id": "flash", "label": "Unraid-Boot (Konfiguration, Lizenz, Plugins, Docker-Templates)",
          "path": BOOT, "enabled": True, "sparse": False, "builtin": True,
          "exclude": ["./bz*", "./previous", "./logs", "./System Volume Information"],
          "hint": "Das Wichtigste. Klein und schnell. Enthält /config mit allem, was Unraid ausmacht."},
@@ -60,6 +92,12 @@ def default_items():
 
 def default_config():
     return {
+        # Backup-Ziele (restic-Repositories); das alte Einzelziel unten wird beim ersten Start zum Ziel "Standard"
+        "targets": [], "targets_set": False,
+        # Abgewählte Unterordner je Quelle (z. B. {"appdata": ["jellyfin-cache"]}); neue Ordner/Container sind automatisch dabei
+        "exclude_dirs": {},
+        # Zeitpläne und Ziele je Quelle/Container/VM (siehe plans.py)
+        "schedules": [], "plans": {}, "sources_off": [],
         "destination": env("UB_DEST", "/backups"),
         # Netzwerk-Freigabe als Ziel (ersetzt "destination", wenn enabled)
         "share": {"enabled": False, "type": "smb", "host": "", "share": "", "subpath": "unraid-backups",
@@ -68,6 +106,12 @@ def default_config():
         "retention": 7,
         "stop_containers": True,
         "stop_vms": False,
+        # Datenbank-Dumps (Postgres/MariaDB-Container, optional SQLite-Dateien in Appdata)
+        "db_dumps": {"enabled": True, "sqlite": False, "skip": []},
+        # Automatischer Restore-Test (Zeitplan): liest das neueste Backup und entpackt Stichproben
+        "restore_test": {"enabled": False, "time": "05:00", "days": [6], "sample": 10, "which": "latest", "max_deep_gb": 50, "read_percent": 5},
+        # Ping-Überwachung: Healthchecks.io / Uptime Kuma melden, wenn ein geplantes Backup ausbleibt
+        "monitor": {"enabled": False, "type": "healthchecks", "url": ""},
         "notify": {"on_success": True, "on_error": True, "targets": []},
         # Verschlüsselung mit age: nur der öffentliche Schlüssel liegt auf dem Server
         "encryption": {"enabled": False, "recipient": ""},
@@ -244,7 +288,15 @@ class JobManager:
     def __init__(self):
         self.current = None
         self.on_finish = None          # Callback(job), wird nach Abschluss in eigenem Thread aufgerufen
+        self.on_start = None           # Callback(job), wird beim Start in eigenem Thread aufgerufen
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _safe(cb, job):
+        try:
+            cb(job)
+        except Exception:  # noqa
+            pass
 
     def busy(self):
         return self.current is not None and self.current.state == "running"
@@ -257,6 +309,8 @@ class JobManager:
             self.current = job
 
         def runner():
+            if self.on_start:
+                threading.Thread(target=self._safe, args=(self.on_start, job), daemon=True).start()
             try:
                 fn(job)
                 if job.state == "running":
@@ -280,10 +334,7 @@ class JobManager:
                     except OSError:
                         pass
                 if self.on_finish:
-                    try:
-                        self.on_finish(job)
-                    except Exception:  # noqa
-                        pass
+                    self._safe(self.on_finish, job)
 
         threading.Thread(target=runner, daemon=True).start()
         return job
@@ -363,6 +414,31 @@ def _run(cmd, timeout=20):
         return 1, ""
 
 
+def _plugin_icon(cfg, name):
+    """Icon eines Plugins: http(s)-URL aus dem <PLUGIN icon="…">-Attribut, sonst ein kleines PNG im Plugin-Ordner (als data:-URI)."""
+    pdir = os.path.join(cfg, "plugins")
+    try:
+        with open(os.path.join(pdir, name + ".plg"), encoding="utf-8", errors="replace") as f:
+            head = f.read(4096)
+        m = re.search(r"<PLUGIN\b[^>]*?\sicon=[\"']([^\"']+)[\"']", head, re.S | re.I)
+        if m and m.group(1).startswith(("http://", "https://")):
+            return m.group(1)
+    except OSError:
+        pass
+    cands = [os.path.join(EMHTTP, name, "images", name + ".png"), os.path.join(EMHTTP, name, name + ".png"),
+             os.path.join(EMHTTP, name, "images", name + ".svg")]
+    cands += [os.path.join(pdir, rel) for rel in (name + "/" + name + ".png", name + "/images/" + name + ".png", name + ".png")]
+    for fp in cands:
+        try:
+            if os.path.isfile(fp) and os.path.getsize(fp) < 80000:
+                import base64
+                with open(fp, "rb") as f:
+                    return ("data:image/svg+xml;base64," if fp.endswith(".svg") else "data:image/png;base64,") + base64.b64encode(f.read()).decode()
+        except OSError:
+            pass
+    return ""
+
+
 def inventory():
     inv = {"containers": [], "vms": [], "plugins": [], "templates": [], "shares": []}
     cfg = os.path.join(BOOT, "config")
@@ -374,6 +450,7 @@ def inventory():
             return []
 
     inv["plugins"] = names(os.path.join(cfg, "plugins"), ".plg")
+    inv["plugin_icons"] = {n: ic for n in inv["plugins"] if (ic := _plugin_icon(cfg, n))}
     inv["templates"] = names(os.path.join(cfg, "plugins", "dockerMan", "templates-user"), ".xml")
     inv["shares"] = names(os.path.join(cfg, "shares"), ".cfg")
     if which("docker"):
@@ -384,13 +461,83 @@ def inventory():
                 if len(p) == 3:
                     inv["containers"].append({"name": p[0], "image": p[1], "state": p[2]})
     if which("virsh"):
-        rc, out = _run(["virsh", "-q", "list", "--all"])
+        rc, out = _run(["virsh", "-q", "list", "--all", "--name"])
         if rc == 0:
-            for line in out.splitlines():
-                p = line.split(None, 2)
-                if len(p) == 3:
-                    inv["vms"].append({"name": p[1], "state": p[2].strip()})
+            for name in [n.strip() for n in out.splitlines() if n.strip()]:
+                inv["vms"].append({"name": name, "state": _run(["virsh", "-q", "domstate", name])[1].strip()})
     return inv
+
+
+# --------------------------------------------------------------------------
+# Katalog: welche Container/VMs gehören zu welchen Ordnern?
+# --------------------------------------------------------------------------
+def _share_dir(src, base):
+    """Quellpfad -> erster Unterordner unterhalb von <share> (appdata/domains), egal ob /mnt/user, /mnt/cache oder /mnt/diskN."""
+    m = re.match(r"^/mnt/[^/]+/%s/([^/]+)" % re.escape(os.path.basename(base.rstrip("/"))), src or "")
+    return m.group(1) if m else None
+
+
+def containers_catalog(appdata=None):
+    """Alle Docker-Container mit den Ordnern in appdata, die sie benutzen. -> [{name,image,state,dirs,other}]"""
+    appdata = appdata or APPDATA
+    if not which("docker"):
+        return []
+    rc, out = _run(["docker", "ps", "-a", "--format", "{{.Names}}"], timeout=30)
+    names = [n for n in out.split() if n]
+    if rc != 0 or not names:
+        return []
+    rc, out = _run(["docker", "inspect"] + names, timeout=90)
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return []
+    mine = _self_container_ids()
+    res = []
+    for c in data:
+        cid = c.get("Id", "")
+        if any(cid.startswith(m) or m.startswith(cid[:12]) for m in mine):
+            continue
+        dirs, other = set(), []
+        for m in c.get("Mounts") or []:
+            if m.get("Type") != "bind":
+                continue
+            src = m.get("Source", "")
+            d = _share_dir(src, appdata)
+            if d:
+                dirs.add(d)
+            elif src.startswith("/mnt/"):
+                other.append(src)
+        icon = ((c.get("Config") or {}).get("Labels") or {}).get("net.unraid.docker.icon", "")
+        if not str(icon).startswith(("http://", "https://")):
+            icon = ""
+        res.append({"name": (c.get("Name") or "").lstrip("/"), "image": (c.get("Config") or {}).get("Image", ""), "icon": icon,
+                    "state": (c.get("State") or {}).get("Status", ""), "dirs": sorted(dirs), "other": sorted(set(other))})
+    return sorted(res, key=lambda x: x["name"].lower())
+
+
+def vms_catalog(domains=None):
+    """Alle VMs mit den Ordnern in domains, in denen ihre Festplatten liegen. -> [{name,state,dirs,other}]"""
+    domains = domains or DOMAINS
+    if not which("virsh"):
+        return []
+    rc, out = _run(["virsh", "-q", "list", "--all", "--name"], timeout=30)
+    res = []
+    if rc != 0:
+        return res
+    for name in [n.strip() for n in out.splitlines() if n.strip()]:        # VM-Namen dürfen Leerzeichen enthalten
+        state = _run(["virsh", "-q", "domstate", name], timeout=15)[1].strip()
+        rc2, o2 = _run(["virsh", "-q", "domblklist", name, "--details"], timeout=30)
+        dirs, other = set(), []
+        for l in o2.splitlines():
+            f = l.split(None, 3)
+            if len(f) == 4 and f[0] == "file" and f[1] == "disk":
+                d = _share_dir(f[3].strip(), domains)
+                if d:
+                    dirs.add(d)
+                else:
+                    other.append(f[3].strip())
+        res.append({"name": name, "state": state, "dirs": sorted(dirs), "other": sorted(set(other))})
+    return sorted(res, key=lambda x: x["name"].lower())
 
 
 # --------------------------------------------------------------------------
@@ -402,38 +549,52 @@ def _self_container_ids():
     return {socket.gethostname()}
 
 
-def stop_containers(job):
+def stop_containers(job, stopped=None, only=None):
+    """Stoppt laufende Container und gibt sie zurück. `only`: nur diese Namen (None = alle).
+    Jeder Container wird VOR dem Stoppen in `stopped` eingetragen, damit er auch nach Abbruch oder Fehler
+    wieder gestartet wird. Datenbanken werden zuletzt gestoppt (und damit zuerst wieder gestartet)."""
+    stopped = [] if stopped is None else stopped
     if not which("docker"):
         job.say("docker nicht verfügbar – Container werden nicht gestoppt.", "warn")
-        return []
-    rc, out = _run(["docker", "ps", "--format", "{{.ID}}\t{{.Names}}"])
+        return stopped
+    import dbdump
+    rc, out = _run(["docker", "ps", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}"])
     mine = _self_container_ids()
     targets = []
     for line in out.splitlines():
-        cid, _, name = line.partition("\t")
-        if cid in mine or any(cid.startswith(m) or m.startswith(cid) for m in mine):
+        cid, name, image = (line.split("\t") + ["", ""])[:3]
+        if not cid or any(cid.startswith(m) or m.startswith(cid) for m in mine):
             continue
-        targets.append((cid, name))
-    for cid, name in targets:
+        if only is not None and name not in only:
+            continue
+        targets.append((bool(dbdump.kind_of(image)), cid, name))
+    for _, cid, name in sorted(targets, key=lambda t: t[0]):
         job.check()
         job.say("Stoppe Container %s …" % name)
+        stopped.append((cid, name))
         _run(["docker", "stop", "-t", "60", cid], timeout=120)
-    return targets
+    return stopped
 
 
 def start_containers(job, targets):
-    for cid, name in targets:
+    for cid, name in reversed(targets):
         job.say("Starte Container %s …" % name)
-        _run(["docker", "start", cid], timeout=60)
+        rc, out = _run(["docker", "start", cid], timeout=60)
+        if rc != 0:
+            job.say("Container %s ließ sich nicht starten – bitte von Hand starten." % name, "error")
 
 
-def stop_vms(job):
+def stop_vms(job, stopped=None, only=None):
+    """Wie stop_containers, für laufende VMs."""
+    stopped = [] if stopped is None else stopped
     if not which("virsh"):
-        return []
+        return stopped
     rc, out = _run(["virsh", "-q", "list", "--name"])
-    vms = [v for v in out.split("\n") if v.strip()]
+    vms = [v.strip() for v in out.split("\n") if v.strip() and (only is None or v.strip() in only)]
     for v in vms:
+        job.check()
         job.say("Fahre VM %s herunter …" % v)
+        stopped.append(v)
         _run(["virsh", "shutdown", v])
     deadline = time.time() + 180
     while vms and time.time() < deadline:
@@ -442,13 +603,18 @@ def stop_vms(job):
         if not [v for v in out.split("\n") if v.strip() in vms]:
             break
         time.sleep(3)
-    return vms
+    return stopped
 
 
 def start_vms(job, vms):
     for v in vms:
         job.say("Starte VM %s …" % v)
         _run(["virsh", "start", v])
+
+
+def affected_by(catalog, members):
+    """Namen der Container/VMs, deren Ordner gesichert werden. members=None: alle mit Daten dort."""
+    return {c["name"] for c in catalog if c["dirs"] and (members is None or set(c["dirs"]) & set(members))}
 
 
 # --------------------------------------------------------------------------
@@ -649,6 +815,10 @@ def list_backups(cfg):
                 "created": m.get("created"), "unraid_version": m.get("unraid_version"),
                 "items": [{"id": i["id"], "bytes_stored": i.get("bytes_stored", 0)} for i in m.get("items", [])],
                 "encrypted": any(i.get("encrypted") for i in m.get("items", [])),
+                "databases": [{"kind": d.get("kind"), "name": d.get("container") or os.path.basename(d.get("source", "")),
+                               "ok": bool(d.get("ok")), "file": d.get("file"), "error": d.get("error"),
+                               "bytes": d.get("bytes_stored", 0), "encrypted": bool(d.get("encrypted"))}
+                              for d in m.get("databases", [])],
                 "size": sum(i.get("bytes_stored", 0) for i in m.get("items", [])),
             })
     out.sort(key=lambda b: b["ts"], reverse=True)
@@ -723,6 +893,7 @@ def run_backup(job, cfg, item_ids, selection=None):
         time.sleep(1)       # gleicher Sekundenstempel -> auf die nächste Sekunde warten
     os.makedirs(part, exist_ok=True)
     comp_cmd, ext = compressor(cfg.get("compression", "zstd"))
+    comp_ext = ext[len(".tar"):]      # ".zst" | ".gz" | ""
     enc_cfg = cfg.get("encryption") or {}
     recipient = enc_cfg.get("recipient") if enc_cfg.get("enabled") else None
     if recipient:
@@ -745,13 +916,21 @@ def run_backup(job, cfg, item_ids, selection=None):
     ids = {i["id"] for i in items}
     stopped_c, stopped_v = [], []
     manifest_items = []
+    db_entries = []
     try:
+        dbc = cfg.get("db_dumps") or {}
+        if dbc.get("enabled") and "appdata" in ids:
+            import dbdump
+            job.step = "Datenbanken sichern"
+            app_item = next(i for i in items if i["id"] == "appdata")
+            db_entries = dbdump.dump_all(job, os.path.join(part, "db"), comp_cmd, comp_ext,
+                                         recipient, dbc, app_item["path"])
         if cfg.get("stop_containers") and ids & {"appdata", "dockerimg"}:
             job.step = "Container stoppen"
-            stopped_c = stop_containers(job)
+            stop_containers(job, stopped_c)
         if cfg.get("stop_vms") and ids & {"domains", "libvirt"}:
             job.step = "VMs herunterfahren"
-            stopped_v = stop_vms(job)
+            stop_vms(job, stopped_v)
 
         # Größen vorab ermitteln -> Gesamtfortschritt und Restzeit in Bytes
         plan = []
@@ -824,6 +1003,8 @@ def run_backup(job, cfg, item_ids, selection=None):
                     "unraid_version": unraid_version(), "items": manifest_items, "inventory": inv}
         if recipient:
             manifest["encryption"] = {"scheme": "age", "recipient": recipient}
+        if db_entries:
+            manifest["databases"] = db_entries
         with open(os.path.join(part, "manifest.json"), "w") as f:
             json.dump(manifest, f, indent=2)
         try:
@@ -934,10 +1115,42 @@ def _restore(job, cfg, bdir, manifest, by_id, selections, keyfile):
     job.say("Wiederherstellung abgeschlossen. Siehe Anleitung für die nächsten Schritte.")
 
 
+def run_restore_db(job, cfg, name, file, key_text=None, target=None):
+    """Spielt einen einzelnen Datenbank-Dump aus dem Backup zurück."""
+    import dbdump
+    bdir = resolve_backup(cfg, name)
+    manifest = load_manifest(cfg, name)
+    entry = next((d for d in manifest.get("databases", []) if d.get("file") == file and d.get("ok")), None)
+    if not entry:
+        raise RuntimeError("Dump nicht gefunden.")
+    keyfile = None
+    if entry.get("encrypted"):
+        if not key_text or "AGE-SECRET-KEY-" not in key_text:
+            raise RuntimeError("Dieser Dump ist verschlüsselt – bitte den privaten Schlüssel angeben.")
+        base_dir = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
+        fd, keyfile = tempfile.mkstemp(prefix="ubkey-", dir=base_dir)
+        with os.fdopen(fd, "w") as kf:
+            kf.write(key_text.strip() + "\n")
+        os.chmod(keyfile, 0o600)
+    try:
+        job.step = "Stelle Datenbank wieder her: %s" % (entry.get("container") or entry.get("source"))
+        job.say("Spiele %s ein …" % entry["file"])
+        dbdump.restore_dump(job, bdir, entry, keyfile, decompressor(entry["file"]), target)
+        job.progress = 100
+        job.say("Datenbank wiederhergestellt.")
+    finally:
+        if keyfile:
+            try:
+                os.unlink(keyfile)
+            except OSError:
+                pass
+
+
 def run_verify(job, cfg, name):
     bdir = resolve_backup(cfg, name)
     manifest = load_manifest(cfg, name)
-    items = manifest["items"]
+    items = list(manifest["items"]) + [dict(d, id="db:" + (d.get("container") or os.path.basename(d.get("source", "")))) 
+                                       for d in manifest.get("databases", []) if d.get("ok")]
     bad = 0
     grand = sum(i.get("bytes_stored", 0) for i in items) or 1
     base = 0
@@ -966,3 +1179,269 @@ def run_verify(job, cfg, name):
     if bad:
         raise RuntimeError("%d Archiv(e) fehlerhaft." % bad)
     job.say("Alle Archive sind intakt.")
+
+
+# --------------------------------------------------------------------------
+# Restore-Test: Backup wirklich lesen, nicht nur die Prüfsumme bilden
+# --------------------------------------------------------------------------
+LS_RE = re.compile(r"^(\S{10})\s+\S+\s+(\d+)\s+\d{4}-\d\d-\d\d\s+\d\d:\d\d(?::\d\d)?\s(.*)$")
+MAX_SAMPLE_BYTES = 64 << 20
+
+
+def _sha256_of(job, path, cb=None):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(CHUNK), b""):
+            job.check()
+            h.update(chunk)
+            if cb:
+                cb(len(chunk))
+    return h.hexdigest()
+
+
+def _stream_stages(job, path, keyfile, encrypted, errf):
+    """Datei -> [age -d] -> [Dekompression]. Gibt (stdout_der_letzten_stufe, procs) zurück."""
+    src = open(path, "rb")
+    prev, procs = src, []
+    if encrypted:
+        p = job.track(subprocess.Popen(["age", "-d", "-i", keyfile], stdin=prev, stdout=subprocess.PIPE, stderr=errf))
+        prev.close()
+        prev, procs = p.stdout, procs + [p]
+    dc = decompressor(path)
+    if dc:
+        p = job.track(subprocess.Popen(dc, stdin=prev, stdout=subprocess.PIPE, stderr=errf))
+        prev.close()
+        prev, procs = p.stdout, procs + [p]
+    return prev, procs
+
+
+def _test_tar(job, path, keyfile, encrypted, stored, sample_n, max_deep):
+    """Liest das ganze Archiv (bei sehr großen die ersten Einträge) und entpackt Stichproben.
+    -> dict(entries, sampled, partial)"""
+    import random
+    limit = None if stored <= max_deep else 20000
+    errf = tempfile.TemporaryFile()
+    verbose = TAR_GNU
+    out, procs = _stream_stages(job, path, keyfile, encrypted, errf)
+    lst = job.track(subprocess.Popen(["tar", "-tvf" if verbose else "-tf", "-"] + (["--utc"] if verbose else []),
+                                     stdin=out, stdout=subprocess.PIPE, stderr=errf))
+    out.close()
+    entries, seen, sample = 0, 0, []
+    cut = False
+    for raw_line in iter(lst.stdout.readline, b""):
+        job.check()
+        line = raw_line.decode("utf-8", "replace").rstrip("\n")
+        entries += 1
+        name, size = line, None
+        if verbose:
+            m = LS_RE.match(line)
+            if not m or m.group(1)[0] != "-":
+                name = None
+            else:
+                name, size = m.group(3), int(m.group(2))
+                if size > MAX_SAMPLE_BYTES:
+                    name = None
+        elif line.endswith("/"):
+            name = None
+        if name:
+            seen += 1
+            if len(sample) < sample_n:
+                sample.append((name, size))
+            else:
+                j = random.randrange(seen)
+                if j < sample_n:
+                    sample[j] = (name, size)
+        if limit and entries >= limit:
+            cut = True
+            break
+    if cut:
+        for p in [lst] + procs:
+            try:
+                p.kill()
+            except OSError:
+                pass
+    lst.stdout.close()
+    for p in [lst] + procs:
+        p.wait()
+    if not cut:
+        bad = [p.returncode for p in [lst] + procs if p.returncode != 0]
+        if bad:
+            errf.seek(0)
+            msg = errf.read().decode("utf-8", "replace").strip().splitlines()
+            raise RuntimeError("Archiv nicht lesbar (Codes %s): %s" % (bad, msg[0] if msg else "unbekannter Fehler"))
+    errf.close()
+    if entries == 0:
+        raise RuntimeError("Archiv ist leer")
+
+    extracted = 0
+    if sample:
+        tmp = tempfile.mkdtemp(prefix="ubtest-", dir="/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None)
+        try:
+            lf = os.path.join(tmp, "list.txt")
+            with open(lf, "w", encoding="utf-8", errors="surrogateescape") as f:
+                f.write("\n".join(n for n, _ in sample) + "\n")
+            xdir = os.path.join(tmp, "x")
+            os.makedirs(xdir)
+            errf = tempfile.TemporaryFile()
+            out, procs = _stream_stages(job, path, keyfile, encrypted, errf)
+            cmd = ["tar", "-xf", "-", "-C", xdir, "-T", lf] + (["--no-wildcards", "--occurrence=1"] if TAR_GNU else [])
+            x = job.track(subprocess.Popen(cmd, stdin=out, stdout=subprocess.DEVNULL, stderr=errf))
+            out.close()
+            x.wait()
+            for p in procs:
+                if x.returncode == 0:
+                    p.wait()
+                else:
+                    p.kill()
+                    p.wait()
+            if x.returncode != 0:
+                errf.seek(0)
+                msg = errf.read().decode("utf-8", "replace").strip().splitlines()
+                raise RuntimeError("Entpacken der Stichprobe fehlgeschlagen: %s" % (msg[0] if msg else x.returncode))
+            for name, size in sample:
+                rel = name[2:] if name.startswith("./") else name
+                p_ = os.path.join(xdir, rel)
+                if not os.path.isfile(p_):
+                    raise RuntimeError("Stichprobe fehlt nach dem Entpacken: %s" % name)
+                if size is not None and os.path.getsize(p_) != size:
+                    raise RuntimeError("Stichprobe hat falsche Größe (%d statt %d Bytes): %s" % (os.path.getsize(p_), size, name))
+                extracted += 1
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    return {"entries": entries, "sampled": extracted, "partial": cut}
+
+
+def _test_db(job, entry, bdir, keyfile):
+    path = os.path.join(bdir, entry["file"])
+    errf = tempfile.TemporaryFile()
+    out, procs = _stream_stages(job, path, keyfile, bool(entry.get("encrypted")), errf)
+    head, size = b"", 0
+    tmpf = None
+    try:
+        if entry.get("kind") == "sqlite":
+            fd, tmpf = tempfile.mkstemp(prefix="ubtest-", suffix=".db")
+            os.close(fd)
+        with open(tmpf, "wb") if tmpf else open(os.devnull, "wb") as sink:
+            for chunk in iter(lambda: out.read(CHUNK), b""):
+                job.check()
+                if len(head) < 4096:
+                    head += chunk[:4096 - len(head)]
+                size += len(chunk)
+                sink.write(chunk)
+        for p in procs:
+            p.wait()
+        if any(p.returncode != 0 for p in procs):
+            errf.seek(0)
+            msg = errf.read().decode("utf-8", "replace").strip().splitlines()
+            raise RuntimeError("nicht lesbar: %s" % (msg[0] if msg else "Fehler beim Entschlüsseln/Entpacken"))
+        if size == 0:
+            raise RuntimeError("Dump ist leer")
+        if entry.get("kind") == "sqlite":
+            if not head.startswith(b"SQLite format 3\x00"):
+                raise RuntimeError("keine SQLite-Datenbank")
+            if which("sqlite3"):
+                r = subprocess.run(["sqlite3", tmpf, "PRAGMA integrity_check"], capture_output=True, text=True, timeout=1800)
+                if r.stdout.strip() != "ok":
+                    raise RuntimeError("SQLite-Prüfung: %s" % (r.stdout.strip() or r.stderr.strip())[:200])
+        elif b"dump" not in head.lower():
+            raise RuntimeError("sieht nicht wie ein SQL-Dump aus")
+    finally:
+        errf.close()
+        if tmpf:
+            try:
+                os.unlink(tmpf)
+            except OSError:
+                pass
+    return {"bytes": size}
+
+
+def run_restore_test(job, cfg, name=None, key_text=None):
+    """Prüft ein Backup (Standard: das neueste dieses Rechners):
+    1. SHA-256 jeder Datei, 2. Archive komplett lesen, 3. Stichproben entpacken und Größe prüfen,
+    4. Datenbank-Dumps lesen (SQLite: integrity_check).
+    Verschlüsselte Backups lassen sich ohne privaten Schlüssel nur per Prüfsumme testen."""
+    rt = cfg.get("restore_test") or {}
+    sample_n = max(1, min(100, int(rt.get("sample", 10) or 10)))
+    max_deep = max(1, int(rt.get("max_deep_gb", 50) or 50)) << 30
+    if not name:
+        mine = [b for b in list_backups(cfg) if b["host"] == hostname()] or list_backups(cfg)
+        if not mine:
+            raise RuntimeError("Es gibt noch kein Backup zum Testen.")
+        if rt.get("which") == "random" and len(mine) > 1:
+            import random
+            name = random.choice(mine)["name"]
+        else:
+            name = mine[0]["name"]
+    bdir = resolve_backup(cfg, name)
+    manifest = load_manifest(cfg, name)
+    work = [("archiv", i) for i in manifest["items"]] + [("db", d) for d in manifest.get("databases", []) if d.get("ok")]
+    failed_dbs = [d for d in manifest.get("databases", []) if not d.get("ok")]
+    job.say("Teste Backup %s (%d Archive, %d Datenbank-Dumps)" % (name, len(manifest["items"]), len(work) - len(manifest["items"])))
+    keyfile = None
+    if key_text and "AGE-SECRET-KEY-" in key_text:
+        base_dir = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
+        fd, keyfile = tempfile.mkstemp(prefix="ubkey-", dir=base_dir)
+        with os.fdopen(fd, "w") as kf:
+            kf.write(key_text.strip() + "\n")
+        os.chmod(keyfile, 0o600)
+    grand = sum(e.get("bytes_stored", 0) for _, e in work) or 1
+    job.report(0, grand)
+    done = 0
+    problems, summary = [], {"backup": name, "archives": 0, "dumps": 0, "checksum_only": 0, "files_sampled": 0, "entries": 0}
+    try:
+        for kind, e in work:
+            job.check()
+            label = e["id"] if kind == "archiv" else e["file"]
+            job.step = "Teste %s" % label
+            path = os.path.join(bdir, e["file"])
+            if not os.path.isfile(path):
+                problems.append("%s: Datei fehlt" % label)
+                job.say("%s: Datei fehlt!" % label, "error")
+                continue
+            try:
+                acc = [done]
+
+                def tick(n, acc=acc):
+                    acc[0] += n
+                    job.report(min(acc[0], grand), grand)
+                got = _sha256_of(job, path, tick)
+                if e.get("sha256") and got != e["sha256"]:
+                    raise RuntimeError("Prüfsumme stimmt nicht")
+                if e.get("encrypted") and not keyfile:
+                    summary["checksum_only"] += 1
+                    job.say("%s: Prüfsumme OK (verschlüsselt – Inhalt ohne privaten Schlüssel nicht prüfbar)" % label, "warn")
+                else:
+                    if e.get("encrypted") and not check_key(keyfile, path):
+                        raise RuntimeError("Der Schlüssel passt nicht zu diesem Backup")
+                    if kind == "archiv":
+                        r = _test_tar(job, path, keyfile, bool(e.get("encrypted")), e.get("bytes_stored", 0), sample_n, max_deep)
+                        summary["archives"] += 1
+                        summary["files_sampled"] += r["sampled"]
+                        summary["entries"] += r["entries"]
+                        job.say("%s: OK – %d Einträge gelesen%s, %d Stichproben entpackt" % (
+                            label, r["entries"], " (nur die ersten, Archiv sehr groß)" if r["partial"] else "", r["sampled"]))
+                    else:
+                        _test_db(job, e, bdir, keyfile)
+                        summary["dumps"] += 1
+                        job.say("%s: OK – Dump lesbar" % label)
+            except Cancelled:
+                raise
+            except Exception as ex:  # noqa
+                problems.append("%s: %s" % (label, ex))
+                job.say("%s: FEHLER – %s" % (label, ex), "error")
+            done += e.get("bytes_stored", 0)
+            job.report(done, grand)
+    finally:
+        if keyfile:
+            try:
+                os.unlink(keyfile)
+            except OSError:
+                pass
+    for d in failed_dbs:
+        job.say("Hinweis: Beim Backup schlug der Dump von %s fehl: %s" % (d.get("container") or d.get("source"), d.get("error")), "warn")
+    summary["problems"] = problems
+    job.result = summary
+    if problems:
+        raise RuntimeError("Restore-Test fehlgeschlagen: %s" % "; ".join(problems[:3]) + (" …" if len(problems) > 3 else ""))
+    job.say("Restore-Test bestanden.%s" % (
+        "" if not summary["checksum_only"] else " (%d verschlüsselte Datei(en) nur per Prüfsumme)" % summary["checksum_only"]))

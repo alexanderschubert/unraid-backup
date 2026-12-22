@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 """Unraid Backup – Webserver (nur Standardbibliothek)."""
-import base64
-import hmac
 import json
 import mimetypes
 import os
@@ -17,7 +15,12 @@ from urllib.parse import urlparse, parse_qs
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import engine  # noqa: E402
+import auth  # noqa: E402
 import notify  # noqa: E402
+import plans  # noqa: E402
+import runs  # noqa: E402
+import targets as T  # noqa: E402
+from netmount import HOST_RE, validate_share, share_source, mounted_source, mount_network  # noqa: E402
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 MODE = engine.env("UB_MODE", "docker")                  # docker | rescue
@@ -29,6 +32,10 @@ if not (os.path.isdir(_cfg_dir) and os.access(_cfg_dir, os.W_OK)):
 CONFIG_DIR = _cfg_dir
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 STATE_FILE = os.path.join(CONFIG_DIR, "state.json")
+HISTORY_FILE = os.path.join(CONFIG_DIR, "history.json")
+runs.configure(CONFIG_DIR)
+AUTH = auth.Auth(CONFIG_DIR, PASSWORD)
+PUBLIC_STATIC = {"/login.js", "/app.css", "/logo.svg", "/favicon.svg", "/favicon.ico", "/apple-touch-icon.png"}
 
 JOBS = engine.JobManager()
 _cfg_lock = threading.Lock()
@@ -42,11 +49,14 @@ def load_config():
     try:
         with open(CONFIG_FILE) as f:
             saved = json.load(f)
-        for k in ("destination", "compression", "retention", "stop_containers", "stop_vms", "schedule", "notify", "encryption"):
+        for k in ("destination", "compression", "retention", "stop_containers", "stop_vms", "schedule", "notify", "encryption", "db_dumps", "monitor", "restore_test", "exclude_dirs", "schedules", "plans", "sources_off"):
             if k in saved:
                 cfg[k] = saved[k]
         if isinstance(saved.get("share"), dict):
             cfg["share"] = {**cfg["share"], **saved["share"]}
+        if isinstance(saved.get("targets"), list):
+            cfg["targets"] = saved["targets"]
+            cfg["targets_set"] = bool(saved.get("targets_set", True))
         known = {i["id"]: i for i in cfg["items"]}
         merged = []
         for it in saved.get("items", []):
@@ -56,6 +66,8 @@ def load_config():
         cfg["items"] = merged
     except (OSError, ValueError):
         pass
+    if not cfg.get("targets") and not cfg.get("targets_set"):
+        cfg["targets"] = T.from_legacy(cfg)        # bisheriges Einzelziel wird zum ersten Ziel
     return cfg
 
 
@@ -111,6 +123,52 @@ def sanitize_config(c):
         if on and not rec:
             raise ValueError("Zum Aktivieren der Verschlüsselung fehlt der öffentliche Schlüssel")
         cfg["encryption"] = {"enabled": on, "recipient": rec}
+    ex = c.get("exclude_dirs")
+    if isinstance(ex, dict):
+        cfg["exclude_dirs"] = {k: sorted({d for d in v if isinstance(d, str) and d and "/" not in d and d not in (".", "..")})[:2000]
+                               for k, v in ex.items() if re.match(r"^[a-z0-9_-]{1,32}$", str(k)) and isinstance(v, list) and v}
+    tg = c.get("targets")
+    if isinstance(tg, list):
+        old = {t["id"]: t for t in cfg.get("targets", [])}
+        out, used = [], set()
+        for t in tg[:20]:
+            if not isinstance(t, dict):
+                continue
+            t = dict(t)
+            if not T.ID_RE.match(str(t.get("id", ""))):
+                t["id"] = T.new_id(used | set(old), str(t.get("name", "")))
+            if t["id"] in used:
+                continue
+            used.add(t["id"])
+            out.append(T.sanitize(t, old.get(t["id"])))
+        cfg["targets"], cfg["targets_set"] = out, True
+        runs.invalidate()
+    plans.sanitize(c, cfg)
+    dbd = c.get("db_dumps")
+    if isinstance(dbd, dict):
+        cfg["db_dumps"] = {"enabled": bool(dbd.get("enabled")), "sqlite": bool(dbd.get("sqlite")),
+                           "skip": [n for n in dbd.get("skip", []) if isinstance(n, str) and re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$", n)][:50]}
+    rt = c.get("restore_test")
+    if isinstance(rt, dict) and re.match(r"^\d{2}:\d{2}$", str(rt.get("time", ""))):
+        cfg["restore_test"] = {
+            "enabled": bool(rt.get("enabled")), "time": rt["time"],
+            "days": [d for d in rt.get("days", []) if d in range(7)],
+            "sample": rt["sample"] if isinstance(rt.get("sample"), int) and 1 <= rt["sample"] <= 100 else 10,
+            "which": rt.get("which") if rt.get("which") in ("latest", "random") else "latest",
+            "max_deep_gb": rt["max_deep_gb"] if isinstance(rt.get("max_deep_gb"), int) and 1 <= rt["max_deep_gb"] <= 100000 else 50,
+            "read_percent": rt["read_percent"] if isinstance(rt.get("read_percent"), int) and 0 <= rt["read_percent"] <= 100 else 5}
+    mo = c.get("monitor")
+    if isinstance(mo, dict):
+        old = cfg.get("monitor", {})
+        url = str(mo.get("url", "")).strip()[:500] or old.get("url", "")
+        typ = mo.get("type") if mo.get("type") in notify.MONITOR_TYPES else "healthchecks"
+        if mo.get("clear_url"):
+            url = ""
+        if url and not url.startswith(("http://", "https://")):
+            raise ValueError("Ping-URL muss mit http:// oder https:// beginnen")
+        if mo.get("enabled") and not url:
+            raise ValueError("Zum Aktivieren der Überwachung fehlt die Ping-URL")
+        cfg["monitor"] = {"enabled": bool(mo.get("enabled")), "type": typ, "url": url}
     nt = c.get("notify")
     if isinstance(nt, dict):
         old = {t.get("id"): t for t in cfg["notify"].get("targets", [])}
@@ -133,17 +191,27 @@ def sanitize_config(c):
                            "days": [d for d in s.get("days", []) if d in range(7)]}
     if isinstance(c.get("items"), list):
         items = []
+        known = {i["id"]: i for i in engine.default_items()}
         for it in c["items"]:
             if not isinstance(it, dict) or not re.match(r"^[a-z0-9_-]{1,32}$", str(it.get("id", ""))):
                 continue
-            if not str(it.get("path", "")).startswith("/"):
-                continue
+            base = known.get(it["id"])
+            path = str(it.get("path", "")).strip()
+            if base:
+                # Eingebaute Quellen: Name, Hinweis und Sparse-Verhalten sind fest; nur Pfad (nie leer), Ausschlüsse und "aktiv" sind änderbar
+                if not path.startswith("/") or path.rstrip("/") == "":
+                    path = base["path"]
+                label, hint, sparse, builtin = base["label"], base["hint"], base["sparse"], True
+            else:
+                if not path.startswith("/") or path.rstrip("/") == "" or path.startswith(("/proc", "/sys", "/dev")):
+                    continue                                     # eigene Ordner brauchen einen sinnvollen absoluten Pfad
+                label = str(it.get("label") or "").strip()[:100] or "Eigener Ordner"
+                hint, sparse, builtin = str(it.get("hint", ""))[:200], bool(it.get("sparse")), False
             items.append({
-                "id": it["id"], "label": str(it.get("label") or it["id"])[:100],
-                "path": it["path"].rstrip("/") or "/", "enabled": bool(it.get("enabled")),
-                "sparse": bool(it.get("sparse")), "builtin": bool(it.get("builtin")),
-                "exclude": [str(x) for x in it.get("exclude", []) if str(x).strip()][:50],
-                "hint": str(it.get("hint", ""))[:200],
+                "id": it["id"], "label": label, "path": path.rstrip("/") or "/", "enabled": bool(it.get("enabled")),
+                "sparse": sparse, "builtin": builtin,
+                "exclude": [str(x).strip() for x in it.get("exclude", []) if str(x).strip()][:50],
+                "hint": hint,
             })
         if items:
             cfg["items"] = items
@@ -153,14 +221,99 @@ def sanitize_config(c):
 # --------------------------------------------------------------------------
 # Benachrichtigungen
 # --------------------------------------------------------------------------
+def monitor_ping(job, event, message=""):
+    """Ping-Überwachung nur für Backups (nicht für Restore/Prüfung)."""
+    mon = load_config().get("monitor", {})
+    if job.kind != "backup" or not mon.get("enabled") or not mon.get("url"):
+        return
+    try:
+        notify.ping(mon, event, message)
+    except Exception as e:  # noqa
+        job.say("Ping-Überwachung fehlgeschlagen (%s): %s" % (event, e), "warn")
+
+
+_hist_lock = threading.Lock()
+HISTORY_MAX = 150
+HISTORY_LOG_LINES = 400
+
+
+def load_history():
+    try:
+        with open(HISTORY_FILE) as f:
+            h = json.load(f)
+        return h if isinstance(h, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def record_history(job):
+    """Hält jeden abgeschlossenen Lauf (Backup, Restore, Prüfung, Restore-Test) mit seinem Protokoll fest."""
+    if job.state not in ("done", "error", "cancelled"):
+        return
+    log = job.log
+    if len(log) > HISTORY_LOG_LINES:        # Anfang und Ende behalten
+        log = log[:100] + [{"t": log[100]["t"], "level": "info", "msg": "… %d Zeilen ausgelassen …" % (len(log) - HISTORY_LOG_LINES)}] + log[-(HISTORY_LOG_LINES - 101):]
+    res = job.result or {}
+    entry = {"id": job.id, "kind": job.kind, "title": job.title, "state": job.state, "error": job.error,
+             "started": job.started, "finished": job.finished or time.time(),
+             "bytes": res.get("bytes"), "warnings": sum(1 for l in job.log if l["level"] == "warn"),
+             "summary": {k: res[k] for k in ("name", "archives", "dumps", "files_sampled", "problems") if k in res},
+             "log": [{"t": round(l["t"], 1), "level": l["level"], "msg": l["msg"][:500]} for l in log]}
+    with _hist_lock:
+        h = load_history()
+        h.insert(0, entry)
+        save_json(HISTORY_FILE, h[:HISTORY_MAX])
+
+
+def default_selection(cfg, ids):
+    """Gespeicherte Abwahl (Container/VMs/Ordner) -> Auswahl der Unterordner je Quelle. Neue Ordner sind automatisch dabei."""
+    sel = {}
+    for it in cfg["items"]:
+        ex = (cfg.get("exclude_dirs") or {}).get(it["id"])
+        if it["id"] in ids and ex and os.path.isdir(it["path"]):
+            kids = engine.list_children(it["path"])
+            keep = [k for k in kids if k not in ex]
+            if len(keep) != len(kids):
+                sel[it["id"]] = keep
+    return sel
+
+
+def emergency_sheet(cfg):
+    """Daten für das druckbare Notfallblatt (Schlüssel, Ziele – ohne Zugangsdaten)."""
+    return {"key": runs.read_emergency(), "host": engine.hostname(), "date": datetime.date.today().isoformat(),
+            "unraid_version": engine.unraid_version(),
+            "targets": [{"name": t["name"], "kind": t["kind"], "where": T.describe(t)} for t in cfg.get("targets", [])]}
+
+
+def on_job_started(job):
+    monitor_ping(job, "start", "Backup gestartet auf %s" % engine.hostname())
+
+
 def on_job_finished(job):
+    try:
+        record_history(job)
+    except Exception as e:  # noqa
+        print("history:", e, file=sys.stderr)
+    if job.kind == "restoretest" and job.state in ("done", "error"):
+        st = load_state()
+        st["restore_test"] = {"at": datetime.datetime.now().isoformat(timespec="seconds"), "ok": job.state == "done",
+                              "error": job.error, **(job.result or {})}
+        save_json(STATE_FILE, st)
+    if job.kind == "backup" and job.state in ("done", "error", "cancelled"):
+        if job.state == "done":
+            res = job.result or {}
+            monitor_ping(job, "success", "Backup OK auf %s%s" % (
+                engine.hostname(), (", " + engine.human(res["bytes"])) if res.get("bytes") else ""))
+        else:
+            monitor_ping(job, "fail", "Backup %s auf %s: %s" % (
+                "abgebrochen" if job.state == "cancelled" else "fehlgeschlagen", engine.hostname(), job.error or ""))
     n = load_config().get("notify", {})
     if not n.get("targets") or job.state not in ("done", "error"):
         return
     if (job.state == "done" and not n.get("on_success")) or (job.state == "error" and not n.get("on_error")):
         return
     host = engine.hostname()
-    what = {"backup": "Backup", "restore": "Wiederherstellung", "verify": "Prüfung"}.get(job.kind, job.title)
+    what = {"backup": "Backup", "restore": "Wiederherstellung", "verify": "Prüfung", "restoretest": "Restore-Test"}.get(job.kind, job.title)
     dur = engine.human_dur((job.finished or time.time()) - job.started)
     if job.state == "done":
         title = "✅ %s erfolgreich – %s" % (what, host)
@@ -179,22 +332,63 @@ def on_job_finished(job):
 
 
 JOBS.on_finish = on_job_finished
+JOBS.on_start = on_job_started
 
 
 # --------------------------------------------------------------------------
 # Scheduler
 # --------------------------------------------------------------------------
-def next_run(cfg, now=None):
-    s = cfg["schedule"]
-    if not s.get("enabled") or not s.get("days"):
+def next_run_of(sched, now=None):
+    if not sched.get("enabled") or not sched.get("days"):
         return None
     now = now or datetime.datetime.now()
-    hh, mm = map(int, s["time"].split(":"))
+    hh, mm = map(int, sched["time"].split(":"))
     for add in range(8):
         d = (now + datetime.timedelta(days=add)).replace(hour=hh, minute=mm, second=0, microsecond=0)
-        if d > now and d.weekday() in s["days"]:
+        if d > now and d.weekday() in sched["days"]:
             return d
     return None
+
+
+def next_run(cfg, now=None):
+    """Nächster geplanter Lauf über alle Zeitpläne."""
+    runs_ = [r for r in (next_run_of(x, now) for x in plans.schedule_list(cfg)) if r]
+    return min(runs_) if runs_ else None
+
+
+def _children_of(it):
+    return engine.list_children(it["path"])
+
+
+def plan_groups(cfg, schedule=None, include_off=False):
+    return plans.groups(cfg, engine.containers_catalog(), engine.vms_catalog(), _children_of, schedule=schedule, include_off=include_off)
+
+
+def run_groups(job, cfg, grps, plan):
+    """Führt die Läufe einer Gruppenliste nacheinander aus; ein Fehler stoppt die übrigen nicht."""
+    if not grps:
+        raise RuntimeError("Keine aktive Quelle für diesen Plan.")
+    errs = []
+    for i, g in enumerate(grps, 1):
+        job.say("Lauf %d von %d (%s, %d Quelle(n))" % (i, len(grps), plan, len(g["keys"])))
+        try:
+            runs.run_backup(job, cfg, g["ids"], g["selection"], g["targets"], plan)
+        except engine.Cancelled:
+            raise
+        except Exception as e:  # noqa
+            errs.append(str(e))
+            job.say("FEHLER: %s" % e, "error")
+    if errs:
+        raise RuntimeError("; ".join(errs[:3]))
+
+
+_pending = []
+_pending_lock = threading.Lock()
+
+
+def restore_test_due(cfg, now):
+    rt = cfg.get("restore_test") or {}
+    return bool(rt.get("enabled") and rt.get("days") and now.strftime("%H:%M") == rt.get("time") and now.weekday() in rt["days"])
 
 
 def scheduler_loop():
@@ -202,24 +396,57 @@ def scheduler_loop():
         time.sleep(20)
         try:
             cfg = load_config()
-            s = cfg["schedule"]
-            if not s.get("enabled"):
-                continue
             now = datetime.datetime.now()
-            if now.strftime("%H:%M") != s["time"] or now.weekday() not in s["days"]:
-                continue
-            key = now.strftime("%Y-%m-%d %H:%M")
+            if restore_test_due(cfg, now):
+                key = now.strftime("%Y-%m-%d %H:%M")
+                st = load_state()
+                if st.get("last_restore_test_run") != key:
+                    st["last_restore_test_run"] = key
+                    save_json(STATE_FILE, st)
+                    ecfg = effective(cfg)
+                    try:
+                        def scheduled_test(j, c=ecfg):
+                            lst = runs.list_runs(c)
+                            if lst:
+                                runs.run_restore_test(j, c)
+                            else:
+                                engine.run_restore_test(j, c)
+                        JOBS.start("restoretest", "Geplanter Restore-Test", scheduled_test)
+                    except engine.Busy:
+                        pass
+            # fällige Zeitpläne vormerken (je Minute und Zeitplan nur einmal) und nacheinander starten
+            now = datetime.datetime.now()
             st = load_state()
-            if st.get("last_scheduled") == key:
-                continue
-            st["last_scheduled"] = key
-            save_json(STATE_FILE, st)
-            ids = [i["id"] for i in cfg["items"] if i.get("enabled")]
+            changed = False
+            for sc in plans.schedule_list(cfg):
+                if not sc["enabled"] or not sc["days"] or now.strftime("%H:%M") != sc["time"] or now.weekday() not in sc["days"]:
+                    continue
+                key = now.strftime("%Y-%m-%d %H:%M")
+                if st.get("last_scheduled_" + sc["id"]) == key:
+                    continue
+                st["last_scheduled_" + sc["id"]] = key
+                changed = True
+                with _pending_lock:
+                    if sc["id"] not in _pending:
+                        _pending.append(sc["id"])
+            if changed:
+                save_json(STATE_FILE, st)
+            with _pending_lock:
+                nxt = _pending[0] if _pending and not JOBS.busy() else None
+            if nxt:
+                sid = nxt
+                grps = plan_groups(cfg, schedule=sid)
+                ecfg = cfg
 
-            def scheduled(job, cfg=cfg, ids=ids):
-                job.say("Geplanter Lauf")
-                engine.run_backup(job, effective(cfg), ids)
-            JOBS.start("backup", "Geplantes Backup", scheduled)
+                def scheduled(job, c=ecfg, g=grps, p=sid):
+                    job.say("Geplanter Lauf (%s)" % p)
+                    run_groups(job, c, g, p)
+                try:
+                    JOBS.start("backup", "Geplantes Backup" + ("" if sid == "standard" else " (%s)" % sid), scheduled)
+                    with _pending_lock:
+                        _pending.remove(sid)
+                except engine.Busy:
+                    pass
         except engine.Busy:
             pass
         except Exception as e:  # noqa
@@ -230,67 +457,6 @@ def scheduler_loop():
 # Netzwerk-Freigabe als Backup-Ziel
 # --------------------------------------------------------------------------
 SHARE_MP = "/mnt/ub/share"
-HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-
-
-def validate_share(s):
-    if not HOST_RE.match(s["host"]):
-        raise ValueError("Ungültiger Server (IP oder Name)")
-    if s["type"] == "smb" and not re.match(r"^[A-Za-z0-9._ $-]+$", s["share"]):
-        raise ValueError("Ungültiger Freigabename")
-    if s["type"] == "nfs" and not re.match(r"^/[A-Za-z0-9._/-]*$", s["share"]):
-        raise ValueError("NFS-Export muss mit / beginnen, z. B. /mnt/user/backups")
-
-
-def share_source(s):
-    return "//%s/%s" % (s["host"], s["share"]) if s["type"] == "smb" else "%s:%s" % (s["host"], s["share"])
-
-
-def mounted_source(mp):
-    try:
-        with open("/proc/mounts") as f:
-            for line in f:
-                p = line.split()
-                if len(p) > 1 and p[1] == mp:
-                    return p[0].replace("\\040", " ")
-    except OSError:
-        pass
-    return None
-
-
-def mount_network(kind, host, share, mp, user="", password="", vers=""):
-    os.makedirs(mp, exist_ok=True)
-    creds = None
-    if kind == "smb":
-        creds = tempfile.NamedTemporaryFile("w", delete=False)
-        os.chmod(creds.name, 0o600)
-        if user:
-            creds.write("username=%s\npassword=%s\n" % (user, password))
-        else:
-            creds.write("username=guest\npassword=\n")
-        creds.close()
-        opts = "credentials=%s,iocharset=utf8" % creds.name + ("" if user else ",guest")
-        if vers:
-            opts += ",vers=" + vers
-        cmd = ["mount", "-t", "cifs", "//%s/%s" % (host, share), mp, "-o", opts]
-    else:
-        cmd = ["mount", "-t", "nfs", "-o", "nolock", "%s:%s" % (host, share), mp]
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("Zeitüberschreitung – Server nicht erreichbar?")
-    except FileNotFoundError:
-        raise RuntimeError("mount ist nicht verfügbar (Container braucht --cap-add=SYS_ADMIN und cifs-utils/nfs-utils)")
-    finally:
-        if creds:
-            os.unlink(creds.name)
-    if r.returncode != 0:
-        msg = (r.stderr or r.stdout).strip()
-        if "operation not permitted" in msg.lower() or "permission denied" in msg.lower() and kind == "smb" and not user:
-            msg += " – Zugriff verweigert: Benutzer/Passwort prüfen bzw. Container mit --cap-add=SYS_ADMIN starten."
-        raise RuntimeError(msg or "mount fehlgeschlagen")
-
-
 def ensure_share(s):
     """Bindet die konfigurierte Freigabe ein (falls nötig) und liefert den Mountpoint."""
     src = share_source(s)
@@ -321,6 +487,12 @@ def effective(cfg, strict=True):
 def public_config(cfg):
     out = json.loads(json.dumps(cfg))
     out["share"]["has_password"] = bool(out["share"].pop("password", ""))
+    out["targets"] = [T.public(t) for t in out.get("targets", [])]
+    out["emergency_key"] = runs.emergency_exists()
+    mon = out.get("monitor", {})
+    u = mon.pop("url", "")      # enthält meist ein Geheimnis (UUID/Token) -> nur Host anzeigen
+    mon["has_url"] = bool(u)
+    mon["host"] = re.sub(r"^https?://([^/?#]+).*$", r"\1", u) if u else ""
     for t in out["notify"]["targets"]:
         for k in notify.SECRETS:
             if k in t:
@@ -405,17 +577,49 @@ class Handler(BaseHTTPRequestHandler):
     def _err(self, code, msg):
         self._send(code, {"error": msg})
 
+    def _cookie(self, name):
+        for part in self.headers.get("Cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == name:
+                return v
+        return ""
+
     def _authed(self):
-        if not PASSWORD:
+        if not AUTH.enabled:
             return True
-        h = self.headers.get("Authorization", "")
-        if h.startswith("Basic "):
-            try:
-                _, _, pw = base64.b64decode(h[6:]).decode().partition(":")
-                return hmac.compare_digest(pw, PASSWORD)
-            except Exception:  # noqa
-                return False
-        return False
+        if AUTH.check_token(self._cookie("ub_session")):
+            return True
+        # Basic nur für Skripte (curl o. ä.). Browser senden Sec-Fetch-*; ein dort gemerkter Basic-Login
+        # (aus einer älteren Version) würde sonst Anmeldeseite und Abmelden aushebeln.
+        if self.headers.get("Sec-Fetch-Mode"):
+            return False
+        return AUTH.check_basic(self.headers.get("Authorization", ""))
+
+    def _session_header(self, token, life):
+        secure = "; Secure" if self.headers.get("X-Forwarded-Proto", "") == "https" else ""
+        return {"Set-Cookie": "ub_session=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d%s" % (token, life, secure)}
+
+    def _login(self):
+        ip = self.client_address[0]
+        wait = AUTH.wait_time(ip)
+        if wait:
+            return self._send(429, {"error": "Zu viele Versuche. Bitte in %d Sekunden erneut versuchen." % wait, "retry": wait})
+        try:
+            body = self._body()
+        except ValueError:
+            return self._err(400, "Ungültige Anfrage")
+        if not AUTH.enabled:
+            return self._send(200, {"ok": True})
+        if AUTH.verify(str(body.get("password", ""))):
+            AUTH.succeeded(ip)
+            token, life = AUTH.make_token(bool(body.get("remember")))
+            return self._send(200, {"ok": True}, extra=self._session_header(token, life))
+        AUTH.failed(ip)
+        time.sleep(0.6)
+        return self._send(401, {"error": "Falsches Passwort."})
+
+    def _logout(self):
+        return self._send(200, {"ok": True}, extra=self._session_header("", 0))
 
     def _body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -437,10 +641,20 @@ class Handler(BaseHTTPRequestHandler):
         self._dispatch("DELETE")
 
     def _dispatch(self, method):
-        if not self._authed():
-            return self._send(401, {"error": "Anmeldung erforderlich"},
-                              extra={"WWW-Authenticate": 'Basic realm="Unraid Backup"'})
         u = urlparse(self.path)
+        # ohne Anmeldung erreichbar: Sitzungsstatus, Anmelden, Abmelden, Dateien der Anmeldeseite
+        if u.path == "/api/session" and method == "GET":
+            return self._send(200, {"auth": AUTH.enabled, "authed": self._authed(), "source": AUTH.source})
+        if u.path in ("/api/login", "/api/logout") and method == "POST":
+            if self.headers.get("X-Requested-With") != "ub":
+                return self._err(403, "CSRF-Schutz")
+            return self._login() if u.path == "/api/login" else self._logout()
+        if not self._authed():
+            if method == "GET" and u.path in PUBLIC_STATIC:
+                return self._static(u.path)
+            if u.path.startswith("/api/") or method != "GET":
+                return self._send(401, {"error": "Anmeldung erforderlich", "login": True})
+            return self._static("/login.html")           # jede Seite zeigt ohne Anmeldung die Anmeldeseite
         if not u.path.startswith("/api/"):
             return self._static(u.path)
         # CSRF-Schutz: Schreibende Aufrufe brauchen einen Custom-Header
@@ -507,6 +721,22 @@ class Handler(BaseHTTPRequestHandler):
             res = notify.send_all(targets, "🔔 Unraid Backup – Testnachricht",
                                   "Wenn du das liest, funktioniert die Benachrichtigung auf %s." % engine.hostname(), "ok")
             return self._send(200, {"results": [{"name": n, "error": e} for n, e in res]})
+        if path == "monitor/test" and method == "POST":
+            mon = dict(raw.get("monitor", {}))
+            if body.get("type") in notify.MONITOR_TYPES:
+                mon["type"] = body["type"]
+            if isinstance(body.get("url"), str) and body["url"].strip():
+                mon["url"] = body["url"].strip()
+            if not mon.get("url"):
+                raise ValueError("Keine Ping-URL eingetragen")
+            try:
+                notify.ping(mon, "log", "Testping von Unraid Backup (%s)" % engine.hostname())
+            except Exception as e:  # noqa
+                raise ValueError("Ping fehlgeschlagen: %s" % e)
+            return self._send(200, {"ok": True})
+        if path == "backup/profile" and method == "GET" and q["name"][0].startswith("@"):
+            return self._send(200, runs.load_steckbrief(effective(raw, strict=False), q["name"][0]), "text/html; charset=utf-8", {
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
         if path == "backup/profile" and method == "GET":
             bdir = engine.resolve_backup(effective(raw), q["name"][0])
             fp = os.path.join(bdir, "steckbrief.html")
@@ -515,6 +745,77 @@ class Handler(BaseHTTPRequestHandler):
             with open(fp, "rb") as f:
                 return self._send(200, f.read(), "text/html; charset=utf-8", {
                     "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
+        if path == "target/hostkey" and method == "POST":
+            port = body.get("port") if isinstance(body.get("port"), int) else 22
+            return self._send(200, {"keys": T.scan_host_key(str(body.get("host", "")).strip(), port)})
+        if path == "target/test" and method == "POST":
+            old = {t["id"]: t for t in raw.get("targets", [])}
+            t = dict(body.get("target") or {})
+            t["id"] = t.get("id") if T.ID_RE.match(str(t.get("id", ""))) else "test"
+            new = T.sanitize(t, old.get(t["id"]))
+            import resticeng
+            info = {"ok": True, "path": T.describe(new), "repo": "new"}
+            try:
+                url, env = T.repo_spec(new, CONFIG_DIR, create=True)
+            except OSError as e:
+                raise ValueError("Ordner nicht beschreibbar: %s" % e)
+            except Exception as e:  # noqa
+                raise ValueError("Verbindung fehlgeschlagen: %s" % e)
+            if new["kind"] in T.LOCAL:
+                base = os.path.dirname(url)
+                if not os.access(base, os.W_OK):
+                    raise ValueError("Der Ordner ist nicht beschreibbar.")
+                info.update(engine.disk_usage(base))
+            repo = resticeng.Repo(url, runs.passfile_for(new), env=env, cache_dir=os.path.join(CONFIG_DIR, "cache", "test"))
+            try:
+                if repo.exists():
+                    info["repo"] = "exists"
+                    info["runs"] = len(resticeng.complete_runs(repo.snapshots()))
+                elif new["kind"] not in T.LOCAL:
+                    # Schreibrecht prüfen: Repository wirklich anlegen und sofort wieder entfernen geht nicht – daher init
+                    repo.init()
+                    info["repo"] = "created"
+            except resticeng.ResticError as e:
+                if e.kind == "password":
+                    info["repo"] = "wrong-password"
+                else:
+                    raise ValueError("Verbindung fehlgeschlagen: %s" % e)
+            return self._send(200, info)
+        if path == "auth/password" and method == "POST":
+            if JOBS.busy():
+                raise engine.Busy()
+            AUTH.set_password(str(body.get("new", "")), str(body.get("current", "")))
+            extra = {}
+            if AUTH.enabled:                       # neue Sitzung für dieses Gerät, alle anderen werden ungültig
+                tok, life = AUTH.make_token(False)
+                extra = self._session_header(tok, life)
+            return self._send(200, {"ok": True, "auth": AUTH.enabled}, extra=extra)
+        if path == "history" and method == "GET":
+            h = load_history()
+            if q.get("id"):
+                e = next((x for x in h if x["id"] == q["id"][0]), None)
+                if not e:
+                    raise ValueError("Eintrag nicht gefunden")
+                return self._send(200, e)
+            return self._send(200, [{k: v for k, v in x.items() if k != "log"} for x in h])
+        if path == "crypto/emergency" and method == "GET":
+            return self._send(200, {"exists": runs.emergency_exists(), "password": runs.has_passfile()})
+        if path == "crypto/emergency" and method == "POST":
+            if JOBS.busy():
+                raise engine.Busy()
+            if body.get("action") == "sheet":
+                if body.get("confirm") is not True:
+                    raise ValueError("Bestätigung fehlt")
+                return self._send(200, emergency_sheet(raw))
+            if body.get("action") == "show":
+                if body.get("confirm") is not True:
+                    raise ValueError("Bestätigung fehlt")
+                key = runs.read_emergency()
+                if not key:
+                    raise ValueError("Es gibt noch keinen Notfallschlüssel.")
+                return self._send(200, {"key": key})
+            key, errs = runs.create_emergency(effective(raw, strict=False), rotate=bool(body.get("rotate")))
+            return self._send(200, {"key": key, "errors": errs})
         if path == "share/test" and method == "POST":
             s = {**raw["share"], **{k: body.get(k, "") for k in ("type", "host", "share", "user", "smb_version")}}
             if body.get("password"):
@@ -529,7 +830,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "share/list" and method == "POST":
             pw = body.get("password") or raw["share"].get("password", "")
             return self._send(200, {"shares": list_smb_shares(str(body.get("host", "")).strip(), str(body.get("user", "")), pw)})
-        cfg = effective(raw)
+        cfg = effective(raw, strict=False)
+        if path == "plans" and method == "GET":
+            ov = plans.overview(cfg, engine.containers_catalog(), engine.vms_catalog(), _children_of,
+                                size_of=lambda iid, d: engine.SIZES.get(iid + "/" + d, os.path.join(next(i["path"] for i in cfg["items"] if i["id"] == iid), d)))
+            ov["schedules"] = [dict(x, next=(next_run_of(x).isoformat() if next_run_of(x) else None)) for x in ov["schedules"]]
+            return self._send(200, ov)
+        if path == "lastbackups" and method == "GET":
+            errs = {}
+            return self._send(200, dict(runs.last_backups(cfg, errs), errors=errs))
+        if path == "sources" and method == "GET":
+            return self._send(200, {"containers": engine.containers_catalog(), "vms": engine.vms_catalog()})
         if path == "items" and method == "GET":
             want_children = q.get("children", ["0"])[0] == "1"
             out = []
@@ -544,23 +855,56 @@ class Handler(BaseHTTPRequestHandler):
                 out.append(row)
             return self._send(200, out)
         if path == "backups" and method == "GET":
-            return self._send(200, engine.list_backups(cfg))
+            errs = {}
+            res = runs.list_runs(cfg, errs) + [dict(b, engine="archive") for b in engine.list_backups(cfg)]
+            res.sort(key=lambda b: b.get("created") or "", reverse=True)
+            return self._send(200, res)
         if path == "backup" and method == "GET":
-            return self._send(200, engine.load_manifest(cfg, q["name"][0]))
+            n = q["name"][0]
+            return self._send(200, runs.load_manifest(cfg, n) if n.startswith("@") else engine.load_manifest(cfg, n))
+        if path == "backup/ls" and method == "GET":
+            n = q["name"][0]
+            if not n.startswith("@"):
+                raise ValueError("Dateiansicht gibt es nur für neue Backups")
+            return self._send(200, runs.browse(cfg, n, q["item"][0], (q.get("path") or [""])[0]))
         if path == "backup" and method == "DELETE":
             if JOBS.busy():
                 raise engine.Busy()
-            engine.delete_backup(cfg, q["name"][0])
+            n = q["name"][0]
+            if n.startswith("@"):
+                runs.delete_run(cfg, n)
+            else:
+                engine.delete_backup(cfg, n)
             return self._send(200, {"ok": True})
         if path == "inventory" and method == "GET":
             return self._send(200, engine.inventory())
         if path == "backup/start" and method == "POST":
+            all_now = not body.get("items")
             ids = body.get("items") or [i["id"] for i in cfg["items"] if i.get("enabled")]
-            sel = body.get("selection") if isinstance(body.get("selection"), dict) else {}
-            sel = {k: [str(x) for x in v] for k, v in sel.items() if isinstance(v, list)}
+            if isinstance(body.get("selection"), dict):
+                sel = {k: [str(x) for x in v] for k, v in body["selection"].items() if isinstance(v, list)}
+                if body.get("remember"):
+                    with _cfg_lock:
+                        stored = load_config()
+                        ex = dict(stored.get("exclude_dirs") or {})
+                        for it in stored["items"]:
+                            if it["id"] in ids and os.path.isdir(it["path"]):
+                                kids = engine.list_children(it["path"])
+                                chosen = set(sel.get(it["id"], kids))
+                                ex[it["id"]] = [k for k in kids if k not in chosen]
+                        stored["exclude_dirs"] = {k: v for k, v in ex.items() if v}
+                        save_json(CONFIG_FILE, stored)
+                    cfg = dict(cfg, exclude_dirs=stored["exclude_dirs"])
+            else:
+                sel = default_selection(cfg, ids)
+
+            tids = [x for x in body.get("targets", []) if isinstance(x, str)] or None
 
             def run(j):
-                engine.run_backup(j, cfg, ids, sel)
+                if all_now:                                  # „Jetzt sichern“ ohne Auswahl: alle aktiven Quellen, je nach eigenem Plan
+                    run_groups(j, cfg, plan_groups(cfg, include_off=True), "manual")
+                else:
+                    runs.run_backup(j, cfg, ids, sel, tids, "manual")
                 if j.result and j.result.get("avg_speed"):
                     st = load_state()
                     st["last_speed"] = j.result["avg_speed"]
@@ -571,6 +915,10 @@ class Handler(BaseHTTPRequestHandler):
             if body.get("confirm") is not True:
                 raise ValueError("Bestätigung fehlt")
             name, sels = body["backup"], body["items"]
+            if name.startswith("@"):
+                runs.parse_name(cfg, name)
+                job = JOBS.start("restore", "Wiederherstellung", lambda j: runs.run_restore(j, cfg, name, sels))
+                return self._send(200, job.snapshot())
             engine.resolve_backup(cfg, name)
             key = body.get("key") if isinstance(body.get("key"), str) else None
             enc_ids = {i["id"] for i in engine.load_manifest(cfg, name)["items"] if i.get("encrypted")}
@@ -581,8 +929,49 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("'age' ist nicht installiert")
             job = JOBS.start("restore", "Wiederherstellung", lambda j: engine.run_restore(j, cfg, name, sels, key))
             return self._send(200, job.snapshot())
+        if path == "restore/db/start" and method == "POST":
+            if body.get("confirm") is not True:
+                raise ValueError("Bestätigung fehlt")
+            name, file = body["backup"], str(body["file"])
+            if name.startswith("@"):
+                runs.parse_name(cfg, name)
+                target = body.get("target") if isinstance(body.get("target"), str) and body["target"].startswith("/") else None
+                job = JOBS.start("restore", "Datenbank-Wiederherstellung", lambda j: runs.run_restore_db(j, cfg, name, file, target))
+                return self._send(200, job.snapshot())
+            engine.resolve_backup(cfg, name)
+            ent = next((d for d in engine.load_manifest(cfg, name).get("databases", []) if d.get("file") == file and d.get("ok")), None)
+            if not ent:
+                raise ValueError("Dump nicht gefunden")
+            key = body.get("key") if isinstance(body.get("key"), str) else None
+            if ent.get("encrypted") and (not key or "AGE-SECRET-KEY-" not in key):
+                raise ValueError("Dieser Dump ist verschlüsselt – bitte den privaten Schlüssel angeben.")
+            target = body.get("target") if isinstance(body.get("target"), str) and body["target"].startswith("/") else None
+            job = JOBS.start("restore", "Datenbank-Wiederherstellung",
+                             lambda j: engine.run_restore_db(j, cfg, name, file, key, target))
+            return self._send(200, job.snapshot())
+        if path == "restoretest/start" and method == "POST":
+            name = body.get("backup") or None
+            if not name or name.startswith("@"):
+                newest = runs.list_runs(cfg)
+                legacy = engine.list_backups(cfg)
+                if name or (newest and (not legacy or newest[0]["created"] >= (legacy[0].get("created") or ""))):
+                    name = name or max(newest, key=lambda b: b["created"])["name"]
+                    runs.parse_name(cfg, name)
+                    job = JOBS.start("restoretest", "Restore-Test", lambda j: runs.run_restore_test(j, cfg, name))
+                    return self._send(200, job.snapshot())
+            if name:
+                engine.resolve_backup(cfg, name)
+            key = body.get("key") if isinstance(body.get("key"), str) else None
+            if key and "AGE-SECRET-KEY-" in key and not engine.which("age"):
+                raise ValueError("'age' ist nicht installiert")
+            job = JOBS.start("restoretest", "Restore-Test", lambda j: engine.run_restore_test(j, cfg, name, key))
+            return self._send(200, job.snapshot())
         if path == "verify/start" and method == "POST":
             name = body["backup"]
+            if name.startswith("@"):
+                runs.parse_name(cfg, name)
+                job = JOBS.start("verify", "Prüfung", lambda j: runs.run_verify(j, cfg, name))
+                return self._send(200, job.snapshot())
             engine.resolve_backup(cfg, name)
             job = JOBS.start("verify", "Prüfung", lambda j: engine.run_verify(j, cfg, name))
             return self._send(200, job.snapshot())
@@ -622,23 +1011,64 @@ class Handler(BaseHTTPRequestHandler):
         self._err(404, "Unbekannter Endpunkt")
 
     def _status(self, cfg):
-        last = engine.list_backups(cfg)
+        errs = {}
+        runs_ = runs.list_runs(cfg, errs)
+        legacy = [dict(b, engine="archive") for b in engine.list_backups(cfg)]
+        last = sorted(runs_ + legacy, key=lambda b: b.get("created") or "", reverse=True)
         nr = next_run(cfg)
+        tstat = [target_status(t) for t in cfg.get("targets", []) if t.get("enabled", True)]
+        first = tstat[0] if tstat else {"path": "", "exists": False, "writable": False, "share": None,
+                                        "error": "Noch kein Backup-Ziel eingerichtet.", "free": 0, "total": 0}
         return {
             "mode": MODE, "hostname": engine.hostname(), "unraid_version": engine.unraid_version(),
-            "destination": {"path": cfg["destination"], "exists": os.path.isdir(cfg["destination"]),
-                            "writable": os.access(cfg["destination"], os.W_OK),
-                            "share": share_source(cfg["share"]) if cfg["share"].get("enabled") else None,
-                            "error": cfg.get("share_error"),
-                            **engine.disk_usage(cfg["destination"])},
+            "destination": {k: first.get(k) for k in ("path", "exists", "writable", "share", "error", "free", "total", "used")},
+            "targets": tstat, "boot": engine.boot_info(),
             "backups": len(last), "last_backup": last[0] if last else None,
             "next_run": nr.isoformat() if nr else None,
-            "schedule_enabled": cfg["schedule"].get("enabled", False),
-            "tools": {n: bool(engine.which(n)) for n in ("zstd", "docker", "virsh", "pigz", "age")},
-            "encryption": cfg.get("encryption", {}).get("enabled", False),
-            "gnu_tar": engine.TAR_GNU, "auth": bool(PASSWORD),
+            "schedule_enabled": any(x["enabled"] for x in plans.schedule_list(cfg)),
+            "tools": {n: bool(engine.which(n)) for n in ("zstd", "docker", "virsh", "pigz", "age", "restic")},
+            "encryption": True, "emergency_key": runs.emergency_exists(),
+            "gnu_tar": engine.TAR_GNU, "auth": AUTH.enabled, "auth_source": AUTH.source,
             "last_speed": load_state().get("last_speed"),
+            "restore_test": load_state().get("restore_test"),
         }
+
+
+_tstat_cache = {}
+
+
+def target_status(t):
+    """Erreichbarkeit und Speicherplatz eines Ziels (30 s zwischengespeichert, damit Netzwerkziele die Seite nicht bremsen)."""
+    now = time.time()
+    c = _tstat_cache.get(t["id"])
+    if c and now - c[0] < 30:
+        return c[1]
+    res = {"id": t["id"], "name": t["name"], "kind": t["kind"], "path": T.describe(t),
+           "share": T.describe(t) if t["kind"] != "folder" else None, "exists": False, "writable": False, "error": None,
+           "free": 0, "total": 0}
+    if t["kind"] not in T.LOCAL:
+        c2 = _tstat_cache.get(t["id"] + ":remote")
+        if c2 and now - c2[0] < 300:
+            return c2[1]
+        res.update({"exists": True, "writable": True, "share": T.describe(t)})
+        try:
+            runs.open_repo(t, create=False).exists()
+        except Exception as e:  # noqa
+            res["error"] = str(e)
+        _tstat_cache[t["id"] + ":remote"] = (now, res)
+        return res
+    try:
+        base = T.base_path(t)
+        res["exists"] = os.path.isdir(base)
+        res["writable"] = os.access(base, os.W_OK) if res["exists"] else False
+        if res["exists"]:
+            res.update(engine.disk_usage(base))
+        elif t["kind"] == "folder":
+            res["error"] = "Der Ordner %s existiert nicht." % base
+    except Exception as e:  # noqa
+        res["error"] = str(e)
+    _tstat_cache[t["id"]] = (now, res)
+    return res
 
 
 def main():

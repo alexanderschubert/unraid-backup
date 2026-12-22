@@ -1,6 +1,9 @@
-# Aus dem Projekt-Hauptordner:  docker compose -f docker/docker-compose.yml up -d --build
+# Fertiges Image:  docker compose -f docker/docker-compose.yml up -d
+# Selbst bauen:    docker compose -f docker/docker-compose.yml up -d --build
+# Testversion:     UB_IMAGE=ghcr.io/alexanderschubert/unraid-backup:dev docker compose ... up -d
 services:
   unraid-backup:
+    image: ${UB_IMAGE:-ghcr.io/alexanderschubert/unraid-backup:latest}
     build:
       context: ..
       dockerfile: docker/Dockerfile
@@ -11,6 +14,7 @@ services:
     environment:
       UB_PASSWORD: ""              # optional: Passwort für die Oberfläche setzen (Benutzername egal)
     volumes:
+      - /usr/local/emhttp/plugins:/usr/local/emhttp/plugins:ro   # optional: Plugin-Icons
       - /boot:/boot                                  # Unraid-Stick (zum Sichern; für Restore rw nötig)
       - /mnt/user:/mnt/user                          # Shares: appdata, system, domains, Backup-Ziel
       - /mnt/user/appdata/unraid-backup:/config      # Einstellungen dieses Programms
