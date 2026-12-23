@@ -157,7 +157,7 @@ def list_runs(cfg, errors=None):
             size = R.tag_value(meta, "size")
             out.append({
                 "name": "@%s/%s" % (t["id"], ts), "engine": "restic", "target": t["id"], "target_name": t["name"],
-                "host": meta.get("hostname", ""), "ts": ts, "created": meta.get("time", "")[:19],
+                "host": meta.get("hostname", ""), "ts": ts, "created": engine.iso_local(meta.get("time", "")),
                 "unraid_version": R.tag_value(meta, "unraid"), "plan": R.plan_of(meta),
                 "items": [{"id": i, "bytes_stored": 0} for i in items],
                 "encrypted": True, "databases": [], "size": int(size) if size and size.isdigit() else 0})
@@ -188,7 +188,7 @@ def last_backups(cfg, errors=None):
                 iid = R.tag_value(snap, "item")
                 if iid not in paths:
                     continue
-                when = snap.get("time", "")[:19]
+                when = engine.iso_local(snap.get("time", ""))
                 for pth in snap.get("paths") or []:
                     if (pth.rstrip("/") or "/") == paths[iid]:
                         put("full", iid, when, tg["name"])
@@ -410,7 +410,7 @@ def run_backup(job, cfg, item_ids, selection=None, target_ids=None, plan="manual
         # Meta-Snapshot je Ziel (zuletzt: erst damit ist der Lauf vollständig)
         job.step = "Inventar & Manifest"
         inv = engine.inventory()
-        created = datetime.datetime.now().isoformat(timespec="seconds")
+        created = engine.iso_local()
         xml_dir = None
         if engine.which("virsh") and inv["vms"]:
             xml_dir = {}

@@ -296,7 +296,7 @@ def on_job_finished(job):
         print("history:", e, file=sys.stderr)
     if job.kind == "restoretest" and job.state in ("done", "error"):
         st = load_state()
-        st["restore_test"] = {"at": datetime.datetime.now().isoformat(timespec="seconds"), "ok": job.state == "done",
+        st["restore_test"] = {"at": engine.iso_local(), "ok": job.state == "done",
                               "error": job.error, **(job.result or {})}
         save_json(STATE_FILE, st)
     if job.kind == "backup" and job.state in ("done", "error", "cancelled"):
@@ -834,7 +834,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "plans" and method == "GET":
             ov = plans.overview(cfg, engine.containers_catalog(), engine.vms_catalog(), _children_of,
                                 size_of=lambda iid, d: engine.SIZES.get(iid + "/" + d, os.path.join(next(i["path"] for i in cfg["items"] if i["id"] == iid), d)))
-            ov["schedules"] = [dict(x, next=(next_run_of(x).isoformat() if next_run_of(x) else None)) for x in ov["schedules"]]
+            ov["schedules"] = [dict(x, next=(engine.iso_local(next_run_of(x).isoformat()) if next_run_of(x) else None)) for x in ov["schedules"]]
             return self._send(200, ov)
         if path == "lastbackups" and method == "GET":
             errs = {}
@@ -1024,7 +1024,8 @@ class Handler(BaseHTTPRequestHandler):
             "destination": {k: first.get(k) for k in ("path", "exists", "writable", "share", "error", "free", "total", "used")},
             "targets": tstat, "boot": engine.boot_info(),
             "backups": len(last), "last_backup": last[0] if last else None,
-            "next_run": nr.isoformat() if nr else None,
+            "next_run": engine.iso_local(nr.isoformat()) if nr else None,
+            "now": engine.iso_local(),
             "schedule_enabled": any(x["enabled"] for x in plans.schedule_list(cfg)),
             "tools": {n: bool(engine.which(n)) for n in ("zstd", "docker", "virsh", "pigz", "age", "restic")},
             "encryption": True, "emergency_key": runs.emergency_exists(),
