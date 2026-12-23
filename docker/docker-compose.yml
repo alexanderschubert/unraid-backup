@@ -12,6 +12,7 @@ services:
     cap_add: [SYS_ADMIN]          # nötig, um SMB/NFS-Freigaben im Container einzubinden
     ports: ["8787:8787"]
     environment:
+      TZ: ${TZ:-Europe/Berlin}     # Zeitzone, nach der die Zeitpläne laufen
       UB_PASSWORD: ""              # optional: Passwort für die Oberfläche setzen (Benutzername egal)
     volumes:
       - /usr/local/emhttp/plugins:/usr/local/emhttp/plugins:ro   # optional: Plugin-Icons

@@ -291,12 +291,15 @@ const PAGES = {
     const lb = st.last_backup;
     const warns = [];
     if (!(st.targets || []).length) { /* kein Ziel: der Begrüßungstext oben genügt */ }
-    else if (d.error) warns.push(["bad", `Die Netzwerk-Freigabe ${d.share} ist nicht erreichbar: ${d.error}`]);
+    else if (d.error) warns.push(["bad", d.share ? `Das Backup-Ziel ${d.share} ist nicht erreichbar: ${d.error}` : `Das Backup-Ziel ist nicht erreichbar: ${d.error}`]);
     else if (!d.share && !d.exists) warns.push(["bad", `Das Backup-Ziel ${d.path} existiert nicht. Bitte unter „Einstellungen“ eine Freigabe oder einen Ordner wählen.`]);
     else if (!d.writable) warns.push(["warn", `Das Backup-Ziel ${d.path} ist nicht beschreibbar (nur Wiederherstellung möglich).`]);
     if (st.boot && !st.boot.config && st.mode !== "rescue") warns.push(["warn", "Der Ordner /boot/config wurde nicht gefunden. Ist /boot in den Container eingebunden? Ohne ihn wird die Unraid-Konfiguration (Lizenz, Plugins, Einstellungen) nicht gesichert."]);
     if (!st.tools.restic) warns.push(["bad", "restic ist nicht installiert – neue Backups und deren Wiederherstellung sind nicht möglich. (Im Rescue-ISO erst ab dem nächsten Release enthalten.)"]);
     if (st.mode !== "rescue" && !st.tools.docker) warns.push(["info", "Docker-Socket nicht eingebunden – Container können nicht automatisch gestoppt werden."]);
+    const zone = /([+-])(\d\d):(\d\d)$/.exec(st.now || "");
+    if (zone && st.mode !== "rescue" && (zone[1] === "-" ? -1 : 1) * (+zone[2] * 60 + +zone[3]) !== -new Date(st.now).getTimezoneOffset())
+      warns.push(["warn", `Der Server rechnet in einer anderen Zeitzone als dein Browser: Dort ist es gerade ${st.now.slice(11, 16)} Uhr. Zeitpläne laufen nach der Uhr des Servers. Die Zeitzone legst du mit der Variable TZ am Container fest, z. B. Europe/Berlin.`]);
     const rt = st.restore_test;
     if (rt && !rt.ok) warns.push(["bad", `Der letzte Restore-Test (${fmtAgo(rt.at)}) ist fehlgeschlagen: ${rt.error || "unbekannter Fehler"}`]);
     else if (rt) warns.push(["info", `Restore-Test ${fmtAgo(rt.at)} bestanden${rt.checksum_only ? " (verschlüsselte Archive nur per Prüfsumme)" : ` – ${rt.archives || 0} Archive gelesen, ${rt.files_sampled || 0} Stichproben entpackt`}.`]);
