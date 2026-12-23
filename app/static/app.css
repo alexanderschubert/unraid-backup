@@ -124,6 +124,7 @@ nav a.on::before{content:"";position:absolute;left:-14px;top:9px;bottom:9px;widt
 .btn{border:1px solid var(--line);background:var(--panel);padding:9px 16px;border-radius:var(--rs);cursor:pointer;font-weight:600;
   display:inline-flex;gap:8px;align-items:center;transition:transform .12s,background .15s,box-shadow .15s,border-color .15s}
 .btn:hover{background:var(--panel2);border-color:color-mix(in srgb,var(--text) 18%,var(--line))}
+a.btn{color:var(--text);text-decoration:none}a.btn.primary{color:var(--accent-ink)}
 .btn:active{transform:scale(.97)}
 .btn.primary{background:linear-gradient(135deg,var(--accent),var(--accent2));border-color:transparent;color:var(--accent-ink);
   box-shadow:0 6px 18px color-mix(in srgb,var(--accent) 35%,transparent)}

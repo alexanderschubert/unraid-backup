@@ -4,6 +4,7 @@
 HOSTNAME="$1"
 [ -n "$HOSTNAME" ] || { echo "usage: $0 hostname"; exit 1; }
 : "${UB_SRC:?UB_SRC nicht gesetzt}"
+UB_TZ="${UB_TZ:-Europe/Berlin}"    # Zeitzone für die angezeigten Uhrzeiten
 
 cleanup() { rm -rf "$tmp"; }
 makefile() { OWNER="$1"; PERMS="$2"; FILENAME="$3"; cat > "$FILENAME"; chown "$OWNER" "$FILENAME"; chmod "$PERMS" "$FILENAME"; }
@@ -13,6 +14,7 @@ tmp="$(mktemp -d)"
 trap cleanup EXIT
 
 mkdir -p "$tmp"/etc/apk "$tmp"/etc/local.d "$tmp"/opt
+ln -s "/usr/share/zoneinfo/$UB_TZ" "$tmp"/etc/localtime
 echo "unraid-rescue" | makefile root:root 0644 "$tmp"/etc/hostname
 
 makefile root:root 0644 "$tmp"/etc/apk/world <<APKS
@@ -52,6 +54,8 @@ setxkbmap
 xset
 dbus
 openssh-client
+tzdata
+icu-data-full
 APKS
 
 cp -r "$UB_SRC" "$tmp"/opt/unraid-backup
@@ -63,8 +67,9 @@ if [ -n "$UB_BIN" ] && [ -d "$UB_BIN" ]; then
   chmod 755 "$tmp"/opt/ub-bin/*
 fi
 
-makefile root:root 0755 "$tmp"/etc/local.d/10-unraid-backup.start <<'START'
+makefile root:root 0755 "$tmp"/etc/local.d/10-unraid-backup.start <<START
 #!/bin/sh
+export TZ="$UB_TZ"
 ( sh /opt/unraid-backup/run-rescue.sh > /var/log/unraid-backup.log 2>&1 & )
 ( sh /opt/unraid-backup/kiosk.sh > /var/log/kiosk.log 2>&1 & )
 START
