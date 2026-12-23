@@ -171,6 +171,20 @@ def hostname():
     return socket.gethostname()
 
 
+def iso_local(s=None):
+    """Zeitangabe als ISO-Text mit Zeitzone des Servers (ohne Angabe: jetzt).
+    Der Abstand zu UTC steht dabei, damit der Browser auch bei abweichender Zeitzone richtig rechnet.
+    Alte Angaben ohne Zeitzone gelten als Ortszeit des Servers."""
+    if s is None:
+        d = datetime.datetime.now()
+    else:
+        m = re.match(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(Z|[+-]\d\d:\d\d)?$", str(s))
+        if not m:
+            return s or ""
+        d = datetime.datetime.fromisoformat(m.group(1) + (m.group(2) or "").replace("Z", "+00:00"))
+    return d.astimezone().isoformat(timespec="seconds")
+
+
 def unraid_version():
     try:
         with open(os.path.join(BOOT, "changes.txt")) as f:
@@ -812,7 +826,7 @@ def list_backups(cfg):
                 continue
             out.append({
                 "name": "%s/%s" % (host, ts), "host": host, "ts": ts,
-                "created": m.get("created"), "unraid_version": m.get("unraid_version"),
+                "created": iso_local(m.get("created") or ""), "unraid_version": m.get("unraid_version"),
                 "items": [{"id": i["id"], "bytes_stored": i.get("bytes_stored", 0)} for i in m.get("items", [])],
                 "encrypted": any(i.get("encrypted") for i in m.get("items", [])),
                 "databases": [{"kind": d.get("kind"), "name": d.get("container") or os.path.basename(d.get("source", "")),
@@ -998,7 +1012,7 @@ def run_backup(job, cfg, item_ids, selection=None):
                 if rc == 0:
                     with open(os.path.join(xdir, vm["name"] + ".xml"), "w") as f:
                         f.write(xml)
-        created = datetime.datetime.now().isoformat(timespec="seconds")
+        created = iso_local()
         manifest = {"format": 1, "created": created, "host": host,
                     "unraid_version": unraid_version(), "items": manifest_items, "inventory": inv}
         if recipient:

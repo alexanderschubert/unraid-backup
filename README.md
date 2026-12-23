@@ -226,3 +226,4 @@ Nur Python-Standardbibliothek, Frontend ohne externe Abhängigkeiten (läuft off
 
 - `docker.img` und VM-Disks sind nur konsistent, wenn Docker/VMs ruhen (Option „VMs herunterfahren“).
 - Zeitplan läuft nur, solange der Container läuft.
+- Zeitpläne laufen nach der Zeitzone des Containers (Variable `TZ`). Unraid setzt sie bei Docker-Vorlagen selbst; bei Compose steht sie in der Datei.

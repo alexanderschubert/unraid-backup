@@ -22,7 +22,7 @@ RUN apk add --no-cache curl bzip2 unzip \
  && unzip -j /tmp/rclone.zip "*/rclone" -d /tmp && install -m 0755 /tmp/rclone /usr/local/bin/rclone
 
 FROM alpine:3.20
-RUN apk add --no-cache python3 tar zstd pigz util-linux docker-cli libvirt-client cifs-utils nfs-utils samba-client age sqlite openssh-client
+RUN apk add --no-cache python3 tar zstd pigz util-linux docker-cli libvirt-client cifs-utils nfs-utils samba-client age sqlite openssh-client tzdata
 COPY --from=tools /usr/local/bin/restic /usr/local/bin/rclone /usr/local/bin/
 COPY app /app
 # Symbol im Unraid-Docker-Tab
