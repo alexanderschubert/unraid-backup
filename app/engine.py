@@ -112,7 +112,7 @@ def default_config():
         "restore_test": {"enabled": False, "time": "05:00", "days": [6], "sample": 10, "which": "latest", "max_deep_gb": 50, "read_percent": 5},
         # Ping-Überwachung: Healthchecks.io / Uptime Kuma melden, wenn ein geplantes Backup ausbleibt
         "monitor": {"enabled": False, "type": "healthchecks", "url": ""},
-        "notify": {"on_success": True, "on_error": True, "targets": []},
+        "notify": {"on_success": True, "on_error": True, "on_gaps": True, "targets": []},
         # Verschlüsselung mit age: nur der öffentliche Schlüssel liegt auf dem Server
         "encryption": {"enabled": False, "recipient": ""},
         "items": default_items(),

@@ -286,7 +286,7 @@ async function startBackup(ids, selection, targets, remember) {
 
 const PAGES = {
   async dashboard() {
-    const [st, inv, pv, cfgNow] = await Promise.all([get("status"), get("inventory"), get("plans").catch(() => null), get("config")]);
+    const [st, inv, pv, cfgNow, gaps] = await Promise.all([get("status"), get("inventory"), get("plans").catch(() => null), get("config"), get("gaps").catch(() => [])]);
     S.status = st; renderNav();
     const d = st.destination, used = d.total ? (1 - d.free / d.total) * 100 : 0;
     const lb = st.last_backup;
@@ -325,8 +325,12 @@ const PAGES = {
     if (rescue && level === "ok") heroTxt.splice(0, 2, "Backups gefunden", `${st.backups} Backup${st.backups === 1 ? "" : "s"} auf ${d.share || d.path} · neuestes ${fmtAgo(lb.created)}`);
     if (rescue && level === "warn") heroTxt.splice(0, 2, "Keine Backups gefunden", "Prüfe unter Einstellungen den Ordner des Ziels und das Backup-Passwort bzw. den Notfallschlüssel.");
     if (rescue && level === "bad") heroTxt[1] = "Prüfe die Einstellungen, bevor du wiederherstellst.";
+    // Lücken: was nicht (mehr) automatisch gesichert wird. Ohne ein einziges Backup steht oben ohnehin, was zu tun ist.
+    const gapsNow = rescue || noTarget || !lb ? [] : gaps, late = gapsNow.filter((g) => g.reason === "stale");
+    const heroWarn = level === "ok" && gapsNow.length > 0;
+    if (heroWarn) heroTxt[0] = late.length ? "Nicht alles ist aktuell gesichert" : "Es wird nicht alles automatisch gesichert";
     const hero = h("div", { class: "card hero" },
-      h("div", { class: "badge " + (level === "ok" ? "" : level) }, icon(level === "ok" ? "shield" : "alert")),
+      h("div", { class: "badge " + (heroWarn ? "warn" : level === "ok" ? "" : level) }, icon(level === "ok" && !heroWarn ? "shield" : "alert")),
       h("div", { class: "txt" }, h("h1", {}, heroTxt[0]), h("p", { class: "muted" }, heroTxt[1] + `  ·  Server „${st.hostname}“`)),
       h("div", { class: "act" }, noTarget
         ? h("a", { class: "btn primary", href: "#settings" }, "Ziel einrichten")
@@ -335,6 +339,7 @@ const PAGES = {
     return h("div", {},
       hero,
       warns.map(([c, m]) => h("div", { class: "notice " + c }, m)),
+      gapsView(gapsNow, inv, pv),
       h("div", { class: "grid g4" },
         stat("Letztes Backup", lb ? fmtAgo(lb.created) : "Noch keins", lb ? `${fmtDate(lb.created)} · ${fmtBytes(lb.size)}` : rescue ? "im Ziel nichts gefunden" : "Erstelle jetzt dein erstes Backup", null, "clock"),
         stat("Gespeicherte Backups", String(st.backups), d.share ? `auf ${d.share}` : "im Ziel " + d.path, null, "stack"),
@@ -870,8 +875,9 @@ const PAGES = {
     const drawNotify = () => {
       const n = c.notify;
       nBox.replaceChildren(
-        sw("Bei Erfolg benachrichtigen", "Nach jedem erfolgreichen Backup oder Restore.", "on_success", n),
+        sw("Bei Erfolg benachrichtigen", "Nach jedem erfolgreichen Backup oder Restore, mit Liste der gesicherten Container, VMs und Ordner.", "on_success", n),
         sw("Bei Fehlern benachrichtigen", "Empfohlen. Sofort, wenn etwas schiefgeht.", "on_error", n),
+        sw("Bei Lücken benachrichtigen", "Höchstens einmal am Tag: wenn etwas nicht automatisch gesichert wird oder ein geplanter Lauf ausgeblieben ist.", "on_gaps", n),
         ...n.targets.map((t, ix) => h("div", { class: "card", style: "background:var(--panel2);margin-bottom:12px;box-shadow:none" },
           h("div", { class: "row", style: t.collapsed ? "" : "margin-bottom:12px" },
             h("button", { class: "btn sm", title: t.collapsed ? "Aufklappen" : "Einklappen", onclick: () => { t.collapsed = !t.collapsed; drawNotify(); } }, t.collapsed ? "▸" : "▾"),
@@ -1264,8 +1270,30 @@ function schedText(sc) {
   const d = sc.days.length === 7 ? "täglich" : sc.days.map((x) => DAYS[x]).join(", ");
   return `${d} ${sc.time}`;
 }
-async function savePlans(patch) {
+// Was wird nicht (mehr) automatisch gesichert? Bewusste Entscheidungen lassen sich abhaken.
+function gapsView(gaps, inv, pv) {
+  if (!gaps.length) return null;
+  const rows = new Map([...((pv && pv.containers) || []), ...((pv && pv.vms) || [])].map((r) => [r.key, r]));
+  const of = (reason) => gaps.filter((g) => g.reason === reason);
+  const accept = (list) => h("button", { class: "btn sm", title: "Nicht mehr darauf hinweisen", onclick: guard(async () => { await api("POST", "gaps/ok", { keys: list.map((g) => g.key) }); render(); }) }, "So ist es gewollt");
+  const box = (cls, title, text, list, ...actions) => list.length ? h("div", { class: "notice gap " + cls }, h("b", {}, title), h("div", { class: "muted" }, text),
+    h("div", { style: "margin:10px 0" }, nameChips(list.map((g) => ({ name: g.label + (cls === "bad" ? (g.last ? ` · ${fmtAgo(g.last)}` : " · noch nie") : ""), icon: (rows.get(g.key) || {}).icon || "" })), 14)),
+    actions.length ? h("div", { class: "row" }, actions) : null) : null;
+  const n = (list, one, many) => (list.length === 1 ? one : `${list.length} ${many}`);
+  const stale = of("stale"), off = of("off"), manual = of("manual"), sched = of("schedule"), target = of("target");
+  return h("div", {},
+    box("bad", n(stale, "Eine Quelle wurde beim letzten geplanten Lauf nicht gesichert", "Quellen wurden beim letzten geplanten Lauf nicht gesichert"), "Im Protokoll steht, woran es lag. Beim nächsten erfolgreichen Lauf verschwindet der Hinweis.", stale,
+      h("a", { class: "btn sm", href: "#log" }, "Protokoll öffnen")),
+    target.length ? h("div", { class: "notice warn" }, `Nicht erreichbar: ${target.map((g) => g.label).join(", ")}. Ob dort alles aktuell gesichert ist, lässt sich gerade nicht prüfen.`) : null,
+    sched.length ? h("div", { class: "notice warn" }, h("b", {}, "Es ist kein automatischer Zeitplan aktiv"), h("div", { class: "muted", style: "margin-bottom:10px" }, "Gesichert wird nur, wenn du selbst auf „Jetzt sichern“ klickst."),
+      h("div", { class: "row" }, h("a", { class: "btn sm primary", href: "#settings" }, "Zeitplan einrichten"), accept(sched))) : null,
+    box("warn", n(off, "Eine Quelle wird nicht gesichert", "Quellen werden nicht gesichert"), "Sie sind ausgeschaltet und fehlen in jedem Backup.", off,
+      h("button", { class: "btn sm primary", onclick: guard(async () => { S.config = await api("POST", "plans/enabled", { keys: off.map((g) => g.key), on: true }); render(); }) }, off.length === 1 ? "Einschalten" : "Alle einschalten"), accept(off)),
+    box("warn", n(manual, "Eine Quelle wird nur manuell gesichert", "Quellen werden nur manuell gesichert"), "Sie haben keinen aktiven Zeitplan. Ändern kannst du das unten in der Liste.", manual, accept(manual)));
+}
+async function savePlans(patch, wanted) {      // wanted: Zeilen, die bewusst nur noch manuell laufen
   S.config = await api("PUT", "config", patch);
+  if (wanted) await api("POST", "gaps/ok", { keys: wanted });
   S.status = await get("status");
   render();
 }
@@ -1285,7 +1313,7 @@ function sourcesView(pv, cfg, st, inv) {
       const v = e.target.value;
       if (v === "inherit") delete plans[r.key];
       else plans[r.key] = { schedule: v, targets: (plans[r.key] || {}).targets || (r.own || !canInherit ? r.targets : r.targets) || null };
-      guard(() => savePlans({ plans }))();
+      guard(() => savePlans({ plans }, v === "off" ? [r.key] : null))();
     } },
       canInherit ? h("option", { value: "inherit", selected: !r.own }, `Wie ${parentLabel}`) : null,
       scheds.map((x) => h("option", { value: x.id, selected: (r.own || !canInherit) && r.schedule === x.id }, x.name + (x.enabled ? "" : " (aus)") + " · " + schedText(x))),
@@ -1399,7 +1427,8 @@ function sourcesView(pv, cfg, st, inv) {
         if (v === "inherit") { if (canInherit(r)) delete plans[r.key]; }
         else plans[r.key] = { schedule: v, targets: r.targets || null };
       }
-      guard(() => savePlans({ plans }))();
+      const keys = selected().map((r) => r.key);
+      guard(() => savePlans({ plans }, v === "off" ? keys : null))();
     } }, h("option", { value: "" }, "Zeitplan setzen …"), h("option", { value: "inherit" }, "Wie die Quelle"),
       scheds.map((x) => h("option", { value: x.id }, x.name + (x.enabled ? "" : " (aus)"))), h("option", { value: "off" }, "Nur manuell")));
     bulkBar = h("div", { class: "card bulkbar" }, barCount,

@@ -456,6 +456,15 @@ def run_backup(job, cfg, item_ids, selection=None, target_ids=None, plan="manual
         job.result = {"name": "@%s/%s" % (repos[0][0]["id"], ts),
                       "bytes": sum(e["bytes_stored"] for e in first),
                       "avg_speed": sum(e["bytes_raw"] for e in first) * len(repos) / dur}
+        # Für die Benachrichtigung: was dieser Lauf gesichert hat (ein Auftrag kann aus mehreren Läufen bestehen)
+        try:
+            done = contents(items, selection)
+        except Exception as e:  # noqa
+            job.say("Inhaltsübersicht nicht möglich: %s" % e, "warn")
+            done = {}
+        done.update(bytes=job.result["bytes"], targets=[t["name"] for t, _ in repos],
+                    dumps=[d.get("container") or d.get("source") or "?" for d in db_entries.get(repos[0][0]["id"], []) if d.get("ok")])
+        job.contents = getattr(job, "contents", []) + [done]
         job.say("Backup abgeschlossen: %s neu gespeichert (%s gelesen)" % (
             engine.human(job.result["bytes"]), engine.human(sum(e["bytes_raw"] for e in first))))
     finally:
@@ -468,6 +477,37 @@ def run_backup(job, cfg, item_ids, selection=None, target_ids=None, plan="manual
 # --------------------------------------------------------------------------
 # Wiederherstellen, prüfen
 # --------------------------------------------------------------------------
+def contents(items, selection):
+    """Namen der gesicherten Container, VMs, sonstigen Ordner und übrigen Quellen."""
+    out = {"containers": [], "vms": [], "folders": [], "system": []}
+    for it in items:
+        cat = engine.containers_catalog(it["path"]) if it["id"] == "appdata" else engine.vms_catalog(it["path"]) if it["id"] == "domains" else None
+        if cat is None:
+            out["system"].append(it["label"].split(" (")[0] if it.get("builtin") else it["label"])
+            continue
+        members = selection.get(it["id"])
+        members = set(engine.list_children(it["path"]) if members is None else members)
+        out["containers" if it["id"] == "appdata" else "vms"] += [c["name"] for c in cat if members & set(c["dirs"])]
+        out["folders"] += sorted(members - {d for c in cat for d in c["dirs"]})
+    return out
+
+
+def contents_text(done):
+    """Mehrere Läufe eines Auftrags -> Zeilen für die Benachrichtigung."""
+    def merged(key):
+        seen = []
+        for d in done:
+            seen += [x for x in d.get(key, []) if x not in seen]
+        return seen
+    lines = []
+    for key, title in (("containers", "Container"), ("vms", "VMs"), ("system", "System"), ("folders", "Weitere Ordner"), ("dumps", "Datenbank-Dumps"), ("targets", "Ziele")):
+        names = merged(key)
+        if names:
+            more = " und %d weitere" % (len(names) - 30) if len(names) > 30 else ""
+            lines.append("%s%s: %s%s" % (title, "" if key in ("system", "targets") else " (%d)" % len(names), ", ".join(names[:30]), more))
+    return lines
+
+
 CONFLICT_MODES = ("rename", "overwrite", "changed", "skip")
 OVERWRITE = {"rename": "always", "overwrite": "always", "changed": "if-changed", "skip": "never"}
 

@@ -16,6 +16,7 @@ from urllib.parse import urlparse, parse_qs
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import engine  # noqa: E402
 import auth  # noqa: E402
+import gaps  # noqa: E402
 import notify  # noqa: E402
 import plans  # noqa: E402
 import runs  # noqa: E402
@@ -33,6 +34,7 @@ CONFIG_DIR = _cfg_dir
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 STATE_FILE = os.path.join(CONFIG_DIR, "state.json")
 HISTORY_FILE = os.path.join(CONFIG_DIR, "history.json")
+GAPS_FILE = os.path.join(CONFIG_DIR, "gaps.json")
 runs.configure(CONFIG_DIR)
 AUTH = auth.Auth(CONFIG_DIR, PASSWORD)
 PUBLIC_STATIC = {"/login.js", "/app.css", "/logo.svg", "/favicon.svg", "/favicon.ico", "/apple-touch-icon.png"}
@@ -52,6 +54,7 @@ def load_config():
         for k in ("destination", "compression", "retention", "stop_containers", "stop_vms", "schedule", "notify", "encryption", "db_dumps", "monitor", "restore_test", "exclude_dirs", "schedules", "plans", "sources_off"):
             if k in saved:
                 cfg[k] = saved[k]
+        cfg["notify"].setdefault("on_gaps", True)
         if isinstance(saved.get("share"), dict):
             cfg["share"] = {**cfg["share"], **saved["share"]}
         if isinstance(saved.get("targets"), list):
@@ -184,7 +187,8 @@ def sanitize_config(c):
                     v = old.get(tid, {}).get(fld, "")
                 new[fld] = v
             targets.append(new)
-        cfg["notify"] = {"on_success": bool(nt.get("on_success")), "on_error": bool(nt.get("on_error")), "targets": targets}
+        cfg["notify"] = {"on_success": bool(nt.get("on_success")), "on_error": bool(nt.get("on_error")),
+                         "on_gaps": bool(nt.get("on_gaps", True)), "targets": targets}
     s = c.get("schedule")
     if isinstance(s, dict) and re.match(r"^\d{2}:\d{2}$", str(s.get("time", ""))):
         cfg["schedule"] = {"enabled": bool(s.get("enabled")), "time": s["time"],
@@ -317,9 +321,12 @@ def on_job_finished(job):
     dur = engine.human_dur((job.finished or time.time()) - job.started)
     if job.state == "done":
         title = "✅ %s erfolgreich – %s" % (what, host)
-        lines = ["Dauer: %s" % dur]
-        if job.result and job.result.get("bytes"):
-            lines.append("Größe: %s" % engine.human(job.result["bytes"]))
+        done = getattr(job, "contents", [])
+        lines = runs.contents_text(done)
+        size = sum(d.get("bytes") or 0 for d in done) or (job.result or {}).get("bytes")
+        if size:
+            lines.append("%s: %s" % ("Neu gespeichert" if done else "Größe", engine.human(size)))
+        lines.append("Dauer: %s" % dur)
         warns = sum(1 for l in job.log if l["level"] == "warn")
         if warns:
             lines.append("%d Warnung(en) – Details im Log." % warns)
@@ -327,6 +334,9 @@ def on_job_finished(job):
     else:
         title = "❌ %s fehlgeschlagen – %s" % (what, host)
         lines = ["Fehler: %s" % job.error, "Dauer: %s" % dur]
+        part = runs.contents_text(getattr(job, "contents", []))
+        if part:
+            lines += ["", "Trotzdem gesichert:"] + part
         level = "error"
     notify.send_all(n["targets"], title, "\n".join(lines), level)
 
@@ -389,6 +399,39 @@ _pending_lock = threading.Lock()
 def restore_test_due(cfg, now):
     rt = cfg.get("restore_test") or {}
     return bool(rt.get("enabled") and rt.get("days") and now.strftime("%H:%M") == rt.get("time") and now.weekday() in rt["days"])
+
+
+def gap_report(cfg):
+    if MODE == "rescue":
+        return []
+    ov = plans.overview(cfg, engine.containers_catalog(), engine.vms_catalog(), _children_of)
+    errs = {}
+    last = runs.last_backups(cfg, errs)
+    return gaps.report(GAPS_FILE, cfg, ov, last, errs)
+
+
+def gap_check(cfg, now=None):
+    """Einmal täglich: Lücken melden (nicht während ein Auftrag läuft)."""
+    now = now or datetime.datetime.now().astimezone()
+    if MODE == "rescue" or JOBS.busy() or _pending or not gaps.check_due(GAPS_FILE, now):
+        return False
+    n = cfg.get("notify", {})
+
+    def send(text):
+        if not n.get("targets") or not n.get("on_gaps", True):
+            return False
+        return any(err is None for _, err in notify.send_all(n["targets"], "⚠️ Lücken im Backup – %s" % engine.hostname(), text, "warn"))
+    return gaps.daily(GAPS_FILE, gap_report(cfg), send, now)
+
+
+def gap_loop():
+    """Eigener Faden: Ein langsames Ziel darf den Zeitplan nicht aufhalten."""
+    while True:
+        time.sleep(60)
+        try:
+            gap_check(load_config())
+        except Exception as e:  # noqa
+            print("gaps:", e, file=sys.stderr)
 
 
 def scheduler_loop():
@@ -843,7 +886,13 @@ class Handler(BaseHTTPRequestHandler):
                 stored = load_config()
                 stored.update(plans.set_enabled(stored, keys, body.get("on") is True, conts, vms_, _children_of))
                 save_json(CONFIG_FILE, stored)
+            gaps.acknowledge(GAPS_FILE, keys, ok=body.get("on") is not True)      # von Hand ausgeschaltet = gewollt
             return self._send(200, public_config(stored))
+        if path == "gaps" and method == "GET":
+            return self._send(200, gap_report(cfg))
+        if path == "gaps/ok" and method == "POST":
+            gaps.acknowledge(GAPS_FILE, [k for k in body.get("keys") or [] if isinstance(k, str)][:500])
+            return self._send(200, gap_report(cfg))
         if path == "lastbackups" and method == "GET":
             errs = {}
             return self._send(200, dict(runs.last_backups(cfg, errs), errors=errs))
@@ -1082,6 +1131,7 @@ def target_status(t):
 
 def main():
     threading.Thread(target=scheduler_loop, daemon=True).start()
+    threading.Thread(target=gap_loop, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print("Unraid Backup Manager läuft auf Port %d (Modus: %s, Config: %s)" % (PORT, MODE, CONFIG_DIR), flush=True)
     try:
