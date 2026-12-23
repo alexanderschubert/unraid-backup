@@ -57,6 +57,25 @@ us2 = plans.units(cfg, [], [], kids); assert [u for u in us2 if u["item"] == "ap
 cfg["plans"] = {"c:plex": {"schedule": "gibtsnicht", "targets": ["weg"]}}
 assert plans.plan_of(cfg, "c:plex") == ("standard", None)
 
+# Schalter der Übersicht: frühere Abwahl der Ordner wird aufgehoben, andere Zeilen bleiben, wie sie sind
+def on_keys(c): return {r["key"] for l in ("containers", "vms") for r in plans.overview(c, conts, vms, kids)[l] if r["enabled"]}
+def sw(c, keys, on): return dict(c, **plans.set_enabled(c, keys, on, conts, vms, kids))
+c4 = dict(cfg, plans={}, exclude_dirs={"appdata": ["altlast", "immich", "immich-db", "sonarr", "sperrig"]})     # „nur plex“ gemerkt
+vm_on = {"v:Win", "v:HAOS"}
+assert on_keys(c4) == {"c:plex"} | vm_on, on_keys(c4)
+c5 = sw(c4, ["c:sonarr"], True); assert on_keys(c5) == {"c:plex", "c:sonarr"} | vm_on, on_keys(c5)
+assert "sonarr" in [d for x in plans.groups(c5, conts, vms, kids) for d in x["selection"].get("appdata", [])]
+c5 = sw(c5, ["c:immich_server"], True); assert on_keys(c5) == {"c:plex", "c:sonarr", "c:immich_server"} | vm_on       # geteilter Ordner
+c5 = sw(c5, ["appdata"], True); assert "appdata" in on_keys(c5) and "c:immich_postgres" not in on_keys(c5)              # weitere Ordner
+c5 = sw(c5, ["appdata", "c:plex"], False); assert on_keys(c5) == {"c:sonarr", "c:immich_server"} | vm_on
+c5 = sw(c5, ["c:plex", "c:immich_postgres"], True); assert on_keys(c5) == {"c:plex", "c:sonarr", "c:immich_server", "c:immich_postgres"} | vm_on
+c6 = dict(c4, exclude_dirs={}, items=[dict(i, enabled=i["enabled"] and i["id"] != "appdata") for i in c4["items"]])    # Quelle aus -> nur Gewähltes geht an
+assert on_keys(c6) == vm_on and on_keys(sw(c6, ["c:plex"], True)) == {"c:plex"} | vm_on
+assert not next(i for i in sw(c4, ["flash"], False)["items"] if i["id"] == "flash")["enabled"]
+for bad in (lambda: sw(c4, ["c:gibtsnicht"], True), lambda: plans.set_enabled(c4, ["appdata"], False, [], [], kids)):
+    try: bad(); raise SystemExit("Fehler erwartet")
+    except ValueError: pass
+
 # sanitize
 c2 = plans.sanitize({"schedules": [{"id": "ok", "name": "Nachts", "time": "01:30", "days": [1, 2, 9]}, {"id": "standard", "time": "01:00", "days": [1]}, {"id": "BAD ID", "time": "01:00", "days": [1]},
                                    {"id": "ohnezeit", "time": "x", "days": [1]}, {"id": "keintag", "time": "01:00", "days": []}],
