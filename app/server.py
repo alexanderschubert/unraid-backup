@@ -836,6 +836,14 @@ class Handler(BaseHTTPRequestHandler):
                                 size_of=lambda iid, d: engine.SIZES.get(iid + "/" + d, os.path.join(next(i["path"] for i in cfg["items"] if i["id"] == iid), d)))
             ov["schedules"] = [dict(x, next=(engine.iso_local(next_run_of(x).isoformat()) if next_run_of(x) else None)) for x in ov["schedules"]]
             return self._send(200, ov)
+        if path == "plans/enabled" and method == "POST":
+            keys = [k for k in body.get("keys") or [] if isinstance(k, str)]
+            conts, vms_ = engine.containers_catalog(), engine.vms_catalog()
+            with _cfg_lock:
+                stored = load_config()
+                stored.update(plans.set_enabled(stored, keys, body.get("on") is True, conts, vms_, _children_of))
+                save_json(CONFIG_FILE, stored)
+            return self._send(200, public_config(stored))
         if path == "lastbackups" and method == "GET":
             errs = {}
             return self._send(200, dict(runs.last_backups(cfg, errs), errors=errs))
