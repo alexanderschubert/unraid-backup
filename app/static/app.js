@@ -52,7 +52,8 @@ const fmtAgo = (s) => {
   if (m < 1) return "gerade eben";
   if (m < 60) return `vor ${Math.round(m)} Min.`;
   if (m < 1440) return `vor ${Math.round(m / 60)} Std.`;
-  return `vor ${Math.round(m / 1440)} Tagen`;
+  const t = Math.round(m / 1440);
+  return `vor ${t} Tag${t === 1 ? "" : "en"}`;
 };
 
 const ICONS = {
@@ -396,7 +397,7 @@ const PAGES = {
       if ((st.targets || []).length && !tg.length) return toast("Kein Ziel ausgewählt", true);
       await startBackup(ids, selection, tg.map((t) => t.id), remember.checked);
     }) }, icon("save"), "Backup starten");
-    const remember = h("input", { type: "checkbox", checked: true });
+    const remember = h("input", { type: "checkbox" });      // aus: ein einmaliges Backup ändert die automatischen nicht
     const pickedTargets = new Set((st.targets || []).map((t) => t.id));
     const targetPick = (st.targets || []).length > 1 ? h("div", { class: "card", style: "margin-bottom:16px" },
       h("h2", {}, "Wohin sichern?"),
@@ -532,7 +533,7 @@ const PAGES = {
       h("div", { class: "head" }, h("div", {}, h("h1", {}, "Sichern"), h("p", {}, "Wähle aus, was ins Backup soll – Container und VMs lassen sich einzeln abwählen.")), search),
       targetPick,
       cards,
-      h("label", { class: "switch", style: "margin:14px 2px" }, remember, h("div", {}, "Auswahl für automatische Backups merken", h("small", {}, "Abgewählte Container, VMs und Ordner bleiben abgewählt – neue sind automatisch dabei."))),
+      h("label", { class: "switch", style: "margin:14px 2px" }, remember, h("div", {}, "Auswahl auch für automatische Backups übernehmen", h("small", {}, "Aus: gilt nur für dieses Backup. An: Abgewählte Container, VMs und Ordner werden auch in Zukunft nicht mehr automatisch gesichert – neue sind automatisch dabei."))),
       h("div", { class: "card sumcard" }, summary, startBtn),
       h("p", { class: "muted", style: "margin-top:14px" },
         "Tipp: Mit „Container vor Backup stoppen“ (Einstellungen) werden Container konsistent gesichert und danach wieder gestartet."));
@@ -1271,7 +1272,6 @@ async function savePlans(patch) {
 function sourcesView(pv, cfg, st, inv) {
   const targets = cfg.targets || [], scheds = pv.schedules;
   const plans = JSON.parse(JSON.stringify(cfg.plans || {}));
-  const off = new Set(cfg.sources_off || []);
   const schedById = new Map(scheds.map((x) => [x.id, x]));
   const tChips = (r) => {
     const names = r.targets ? r.targets.map((id) => (targets.find((t) => t.id === id) || { name: id }).name) : ["alle Ziele"];
@@ -1311,14 +1311,13 @@ function sourcesView(pv, cfg, st, inv) {
           close(); guard(() => savePlans({ plans }))();
         } }, "Speichern")));
   });
+  const switchRows = async (keys, on) => {
+    S.config = await api("POST", "plans/enabled", { keys, on });
+    S.status = await get("status");
+    render();
+  };
   const toggleRow = (r) => guard(async () => {
-    if (r.kind === "container" || r.kind === "vm") {
-      r.enabled ? off.add(r.key) : off.delete(r.key);
-      await savePlans({ sources_off: [...off] });
-    } else {
-      const items = cfg.items.map((i) => (i.id === r.item ? Object.assign({}, i, { enabled: !r.enabled }) : i));
-      await savePlans({ items });
-    }
+    await switchRows([r.key], !r.enabled);
   });
   const bulk = S.bulk;                                     // null = normaler Modus, sonst Set der gewählten Zeilen
   const picked = new Map();                                // key -> Zeile (nur wählbare, sichtbare Zeilen)
@@ -1327,16 +1326,12 @@ function sourcesView(pv, cfg, st, inv) {
   const syncBar = () => { barCount.textContent = `${bulk.size} ausgewählt`; bulkBar.querySelectorAll("[data-needs]").forEach((el) => { el.disabled = !bulk.size; }); };
   const selected = () => [...bulk].map((k) => picked.get(k)).filter(Boolean);
   const setEnabled = guard(async (on) => {
-    let items = cfg.items;
-    for (const r of selected()) {
-      if (canInherit(r)) { on ? off.delete(r.key) : off.add(r.key); }
-      else items = items.map((i) => (i.id === r.item ? Object.assign({}, i, { enabled: on }) : i));
-    }
-    await savePlans({ sources_off: [...off], items });
+    await switchRows(selected().map((r) => r.key), on);
   });
-  const row = (r, locked) => {
-    const state = r.state ? h("span", { class: "pill " + (r.state === "running" ? "ok" : ""), style: "margin-left:8px" }, r.state === "running" ? "läuft" : r.state === "exited" || r.state === "shut off" ? "aus" : r.state) : null;
-    const tg = h("div", { class: "tg" + (r.enabled ? " on" : ""), title: locked ? "folgt der Quelle" : r.enabled ? "Ausschalten" : "Einschalten", onclick: locked ? null : toggleRow(r) });
+  const row = (r) => {
+    const locked = !!r.missing || (bulk && r.kind === "rest");
+    const state = r.state ? h("span", { class: "pill " + (r.state === "running" ? "ok" : ""), style: "margin-left:8px" }, r.state === "running" ? "läuft" : r.state === "exited" || r.state === "shut off" ? "aus" : r.state === "created" ? "nie gestartet" : r.state === "paused" ? "pausiert" : r.state) : null;
+    const tg = h("div", { class: "tg" + (r.enabled ? " on" : ""), title: locked ? "Ordner nicht gefunden" : r.enabled ? "Ausschalten" : "Einschalten", onclick: locked ? null : toggleRow(r) });
     if (locked) tg.style.opacity = ".4";
     let lead = tg;
     if (bulk) {
@@ -1352,14 +1347,14 @@ function sourcesView(pv, cfg, st, inv) {
     const ava = r.kind === "container" || r.kind === "vm" ? h("span", { class: "ava" + (r.kind === "vm" ? " vm" : "") }, r.icon ? h("img", { src: r.icon, alt: "", loading: "lazy", referrerpolicy: "no-referrer",
       onerror: (e) => { e.target.remove(); } }) : null, (r.label || "?").slice(0, 1).toUpperCase()) : null;
     return h("div", { class: "item" + (r.enabled ? "" : " off") }, lead,
-      h("div", { class: "nmw" }, ava, h("div", { class: "nm" }, h("b", {}, r.label), state, h("small", {}, [r.sub, r.size != null && r.dirs ? fmtBytes(r.size) : "", r.no_data ? "keine eigenen Daten in appdata" : "", (r.other && r.other.length) ? "weitere Daten nicht enthalten: " + r.other.join(", ") : ""].filter(Boolean).join(" · ")), last)),
+      h("div", { class: "nmw" }, ava, h("div", { class: "nm" }, h("b", {}, r.label), state, h("small", {}, [r.sub, r.size != null && r.dirs && !r.missing ? fmtBytes(r.size) : "", r.missing ? "Ordner nicht gefunden" : "", (r.other && r.other.length) ? "weitere Daten nicht enthalten: " + r.other.join(", ") : ""].filter(Boolean).join(" · ")), last)),
       r.enabled ? schedSelect(r) : h("span", { class: "muted" }, "—"),
       r.enabled ? tChips(r) : h("span", { class: "muted" }, ""));
   };
   const section = (title, hint, rows, head) => rows.length ? h("div", {}, h("div", { class: "sec-h" }, h("h2", { style: "margin:0;font-size:18px" }, title), hint ? h("span", { class: "muted" }, hint) : null), h("div", { class: "card list" }, rows)) : null;
   const sys = pv.items.filter((r) => r.exists || r.enabled).map((r) => row(r));
-  const conts = pv.containers.filter((r) => !r.no_data || r.kind === "rest" && r.dirs.length).map((r) => row(r, r.kind === "rest"));
-  const vms = pv.vms.filter((r) => !r.no_data).map((r) => row(r, r.kind === "rest"));
+  const conts = pv.containers.filter((r) => !r.no_data || r.kind === "rest" && r.all_dirs.length).map((r) => row(r));
+  const vms = pv.vms.filter((r) => !r.no_data).map((r) => row(r));
   // Plugins liegen auf dem Boot-Medium: sie folgen der Quelle „flash“ (Zeitplan, Ziele, letzte Sicherung)
   const flash = pv.items.find((r) => r.item === "flash");
   const plugins = ((inv && inv.plugins) || []).map((n) => {
@@ -1380,11 +1375,11 @@ function sourcesView(pv, cfg, st, inv) {
   const newest = (a, b) => (!a ? b : !b ? a : a.time >= b.time ? a : b);
   const lastOf = (l, r) => {
     if (r.kind === "item") return Object.entries(l.dirs).filter(([k]) => k.startsWith(r.item + "/")).reduce((m, [, v]) => newest(m, v), l.full[r.item]);
-    const per = (r.dirs || []).map((d) => newest(l.full[r.item], l.dirs[r.item + "/" + d]));
+    const per = (r.dirs.length ? r.dirs : r.all_dirs).map((d) => newest(l.full[r.item], l.dirs[r.item + "/" + d]));
     return per.length && per.every(Boolean) ? per.reduce((a, b) => (a.time <= b.time ? a : b)) : null;       // ältester Stand zählt
   };
   const fillLast = (l) => lastSlots.forEach(([r, el]) => {
-    if (!(r.dirs ? r.dirs.length : true)) return;
+    if (r.dirs && !r.all_dirs.length) return;
     const v = lastOf(l, r);
     el.textContent = v ? `Zuletzt gesichert ${fmtAgo(v.time)} · ${v.target}` : Object.keys(l.errors || {}).length ? "Letzte Sicherung unbekannt (Ziel nicht erreichbar)" : "Noch nie gesichert";
     el.title = v ? fmtDate(v.time) : "";

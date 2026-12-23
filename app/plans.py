@@ -182,16 +182,62 @@ def overview(cfg, containers, vms, children_of, size_of=None):
         it = next((i for i in cfg.get("items", []) if i["id"] == iid), None)
         if not it or not os.path.isdir(it["path"]):
             continue
-        kids = set(children_of(it)) - set(excl.get(iid, []))
+        src_on, there = bool(it.get("enabled")), set(children_of(it))
+        kids = there - set(excl.get(iid, []))
         claimed = set()
         for c in cat:
             claimed |= set(c["dirs"])
-            dirs = [d for d in c["dirs"] if d in kids]
+            dirs, every = [d for d in c["dirs"] if d in kids], [d for d in c["dirs"] if d in there]
             out[lst].append({"key": prefix + c["name"], "kind": "container" if iid == "appdata" else "vm", "item": iid, "label": c["name"],
-                             "sub": c.get("image") or c.get("state", ""), "icon": c.get("icon", ""), "state": c.get("state", ""), "dirs": dirs, "other": c.get("other", []),
-                             "enabled": bool(dirs) and (prefix + c["name"]) not in off, "no_data": not c["dirs"],
-                             "size": total(iid, dirs), **eff(prefix + c["name"], parent=iid)})
-        rest = sorted(k for k in kids if k not in claimed)
+                             "sub": c.get("image") or c.get("state", ""), "icon": c.get("icon", ""), "state": c.get("state", ""), "dirs": dirs, "all_dirs": every, "other": c.get("other", []),
+                             "enabled": src_on and bool(dirs) and (prefix + c["name"]) not in off, "no_data": not c["dirs"],
+                             "missing": bool(c["dirs"]) and not every, "size": total(iid, dirs or every), **eff(prefix + c["name"], parent=iid)})
+        rest_all = sorted(k for k in there if k not in claimed)
+        rest = [k for k in rest_all if k in kids]
         out[lst].append({"key": iid, "kind": "rest", "item": iid, "label": "Weitere Ordner (zu keinem %s gehörig)" % ("Container" if iid == "appdata" else "VM"),
-                         "sub": it["path"], "dirs": rest, "enabled": bool(rest), "no_data": not rest, "size": total(iid, rest), **eff(iid)})
+                         "sub": it["path"], "dirs": rest, "all_dirs": rest_all, "enabled": src_on and bool(rest), "no_data": not rest_all, "size": total(iid, rest or rest_all), **eff(iid)})
     return out
+
+
+def set_enabled(cfg, keys, on, containers, vms, children_of):
+    """Schaltet Zeilen der Übersicht ein oder aus. Es ändern sich nur die genannten Zeilen:
+    Beim Einschalten wird auch eine frühere Abwahl der Ordner (exclude_dirs) aufgehoben.
+    -> {"items", "sources_off", "exclude_dirs"} zum Speichern"""
+    ov = overview(cfg, containers, vms, children_of)
+    keys = set(keys)
+    off = set(cfg.get("sources_off") or [])
+    excl = {k: set(v) for k, v in (cfg.get("exclude_dirs") or {}).items()}
+    items = [dict(i) for i in cfg.get("items", [])]
+    known = {r["key"] for lst in ("items", "containers", "vms") for r in ov[lst]}
+    if keys - known:
+        raise ValueError("Unbekannte Quelle: %s" % ", ".join(sorted(keys - known)))
+    for it in items:
+        if it["id"] in keys and it["id"] not in ("appdata", "domains"):
+            it["enabled"] = on
+    for iid, lst, cat in (("appdata", "containers", containers), ("domains", "vms", vms)):
+        picked = [r for r in ov[lst] if r["key"] in keys]
+        if not picked:
+            continue
+        ex = excl.setdefault(iid, set())
+        for r in picked:
+            if r["kind"] == "rest":
+                if not on and not cat:                       # ohne Docker/libvirt gehört scheinbar alles zum Rest
+                    raise ValueError("Die Container bzw. VMs sind gerade nicht erreichbar – bitte später noch einmal versuchen.")
+                ex.difference_update(r["all_dirs"]) if on else ex.update(r["all_dirs"])
+            elif on:
+                off.discard(r["key"])
+                ex.difference_update(r["all_dirs"])
+            else:
+                off.add(r["key"])
+        if on:
+            for it in items:
+                if it["id"] == iid:
+                    it["enabled"] = True
+            for r in ov[lst]:                                # was vorher aus war und nicht gewählt wurde, bleibt aus
+                if r["key"] in keys or r["enabled"]:
+                    continue
+                if r["kind"] == "rest":
+                    ex.update(r["all_dirs"])
+                elif set(r["all_dirs"]) - ex:
+                    off.add(r["key"])
+    return {"items": items, "sources_off": sorted(off), "exclude_dirs": {k: sorted(v) for k, v in excl.items() if v}}
