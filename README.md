@@ -77,6 +77,7 @@ Der Assistent führt durch vier Schritte: **Was** → **welche Version** → **w
 
 - **Benachrichtigungen:** ntfy, Gotify, Telegram, Discord, Webhook oder E-Mail (SMTP) – bei Erfolg und/oder Fehler,
   mit Testknopf. Einstellbar unter *Einstellungen → Benachrichtigungen*.
+  Die Erfolgsmeldung nennt die gesicherten Container, VMs, Ordner und Ziele.
 - **Server-Steckbrief:** Mit jedem Backup entsteht `steckbrief.html` (druckbar): Netzwerk, Shares, Container mit
   Ports/Pfaden, VMs, Plugins, Lizenzdatei und – wenn `/var/local/emhttp` eingebunden ist – die Platten-Zuordnung
   mit Seriennummern.
@@ -100,6 +101,15 @@ Backup wirklich:
 Bei Fehlern kommt eine Benachrichtigung; das Ergebnis steht auf der Übersicht. **Verschlüsselte Backups** lassen sich
 zeitgesteuert nur per Prüfsumme testen, weil der Server den privaten Schlüssel nicht kennt. Beim manuellen Test kann der
 Schlüssel für den vollständigen Test angegeben werden (wird nur kurz im RAM gehalten).
+
+## Lücken im Backup
+
+Die Übersicht warnt, wenn etwas **nicht automatisch gesichert** wird: ausgeschaltete Container, VMs und Ordner, Quellen ohne aktiven
+Zeitplan und Quellen, die der letzte geplante Lauf nicht gesichert hat (gemeldet 4 Stunden nach der geplanten Zeit).
+Was Absicht ist, hakst du mit „So ist es gewollt“ ab. Schaltest du etwas selbst in der Liste aus oder auf „Nur manuell“, gilt das als Absicht.
+
+Auf Wunsch kommt dazu eine Benachrichtigung (*Einstellungen → Benachrichtigungen → Bei Lücken*): höchstens einmal am Tag ab 9 Uhr,
+sofort bei neuen Lücken, sonst einmal pro Woche als Erinnerung.
 
 ## Ping-Überwachung
 

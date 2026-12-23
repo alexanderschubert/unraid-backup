@@ -332,3 +332,4 @@ body:has(.jobbar:not(.hidden)) .bulkbar,body:has(.jobbar:not(.hidden)) .sumcard{
 .chips.names{margin-top:6px}.chips.names .chip{display:inline-flex;align-items:center;gap:6px;padding:2px 9px;font-size:12.5px}
 .chips.names .chip img{width:15px;height:15px;object-fit:contain}
 .nameslot{font-size:12.5px;min-width:0}
+.notice.gap .chip{font-size:12.5px}
