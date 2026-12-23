@@ -184,7 +184,10 @@ Stick und Shares – nicht ins Internet stellen.
 sh rescue/build-iso.sh        # erzeugt rescue/out/*.iso (Alpine Linux + diese App)
 ```
 
-ISO einfach auf den Ventoy-Stick kopieren, davon booten (BIOS und UEFI). Nach ca. einer Minute
+Uhrzeiten zeigt das Rescue-System in der Zeitzone Europe/Berlin. Für eine andere beim Bauen `UB_TZ` setzen,
+z. B. `UB_TZ=Europe/Vienna sh rescue/build-iso.sh`.
+
+ISO einfach auf den Ventoy-Stick kopieren, davon booten (BIOS und UEFI, Secure Boot im BIOS ausschalten). Nach ca. einer Minute
 startet die GUI **automatisch im Vollbild auf dem Bildschirm des Servers** (Kiosk-Modus, deutsches
 Tastaturlayout). Zusätzlich ist sie im Netz unter `http://<ip>:8787` erreichbar. Benötigt ca. 4 GB RAM. Dasselbe ISO lässt sich mit `dd`/Balena Etcher auch
 direkt auf einen eigenen Stick schreiben.

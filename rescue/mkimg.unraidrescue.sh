@@ -10,6 +10,6 @@ profile_unraidrescue() {
 		dosfstools cifs-utils nfs-utils samba-client age rsync parted sfdisk iproute2 ethtool
 		eudev udev-init-scripts udev-init-scripts-openrc
 		xorg-server xinit xf86-input-libinput xf86-video-vesa xf86-video-fbdev
-		mesa-dri-gallium mesa-egl mesa-gbm openbox firefox font-dejavu setxkbmap xset dbus openssh-client"
+		mesa-dri-gallium mesa-egl mesa-gbm openbox firefox font-dejavu setxkbmap xset dbus openssh-client tzdata icu-data-full"
 	apkovl="genapkovl-unraidrescue.sh"
 }

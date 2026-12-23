@@ -313,28 +313,33 @@ const PAGES = {
           tile(2, "Neuen Stick vorbereiten", "Binde den frischen Unraid-Stick ein. Die alte Konfiguration kommt dorthin.", h("a", { class: "btn", href: "#disks" }, "Laufwerke anzeigen")),
           tile(3, "Zurückspielen", "Wähle das Backup und stelle die Stick-Konfiguration her. Danach Unraid starten.", h("a", { class: "btn", href: "#restore" }, "Wiederherstellen"))));
     }
-    const level = noTarget ? "info" : !d.exists || d.error ? "bad" : !lb ? "warn" : ageH > 72 ? "warn" : "ok";
+    const rescue = st.mode === "rescue";
+    const level = noTarget ? "info" : !d.exists || d.error ? "bad" : !lb ? "warn" : ageH > 72 && !rescue ? "warn" : "ok";
     const heroTxt = {
       info: ["Willkommen – richte zuerst ein Backup-Ziel ein", st.mode === "rescue" ? "Trage dort die Freigabe oder den Server ein, auf dem deine Backups liegen. Danach kannst du wiederherstellen." : "Wähle, wohin gesichert werden soll (NAS-Freigabe, SFTP, S3 oder Laufwerk)."],
       bad: ["Backup-Ziel nicht erreichbar", "Prüfe die Einstellungen, bevor du sicherst."],
       warn: [lb ? "Das letzte Backup ist älter als 3 Tage" : "Noch kein Backup vorhanden", lb ? `Zuletzt gesichert ${fmtAgo(lb.created)}.` : "Sichere jetzt dein erstes komplettes Backup."],
       ok: ["Alles gesichert", `Letztes Backup ${fmtAgo(lb && lb.created)} · ${st.backups} Backup${st.backups === 1 ? "" : "s"} auf ${d.share || d.path}`],
     }[level];
+    if (rescue && level === "ok") heroTxt.splice(0, 2, "Backups gefunden", `${st.backups} Backup${st.backups === 1 ? "" : "s"} auf ${d.share || d.path} · neuestes ${fmtAgo(lb.created)}`);
+    if (rescue && level === "warn") heroTxt.splice(0, 2, "Keine Backups gefunden", "Prüfe unter Einstellungen den Ordner des Ziels und das Backup-Passwort bzw. den Notfallschlüssel.");
+    if (rescue && level === "bad") heroTxt[1] = "Prüfe die Einstellungen, bevor du wiederherstellst.";
     const hero = h("div", { class: "card hero" },
       h("div", { class: "badge " + (level === "ok" ? "" : level) }, icon(level === "ok" ? "shield" : "alert")),
       h("div", { class: "txt" }, h("h1", {}, heroTxt[0]), h("p", { class: "muted" }, heroTxt[1] + `  ·  Server „${st.hostname}“`)),
       h("div", { class: "act" }, noTarget
         ? h("a", { class: "btn primary", href: "#settings" }, "Ziel einrichten")
+        : rescue ? h("a", { class: "btn primary", href: level === "ok" ? "#restore" : "#settings" }, icon(level === "ok" ? "restore" : "gear"), level === "ok" ? "Wiederherstellen" : "Einstellungen")
         : h("button", { class: "btn primary", disabled: !d.writable || !!d.error, onclick: guard(() => startBackup()) }, icon("save"), "Jetzt sichern")));
     return h("div", {},
       hero,
       warns.map(([c, m]) => h("div", { class: "notice " + c }, m)),
       h("div", { class: "grid g4" },
-        stat("Letztes Backup", lb ? fmtAgo(lb.created) : "Noch keins", lb ? `${fmtDate(lb.created)} · ${fmtBytes(lb.size)}` : "Erstelle jetzt dein erstes Backup", null, "clock"),
+        stat("Letztes Backup", lb ? fmtAgo(lb.created) : "Noch keins", lb ? `${fmtDate(lb.created)} · ${fmtBytes(lb.size)}` : rescue ? "im Ziel nichts gefunden" : "Erstelle jetzt dein erstes Backup", null, "clock"),
         stat("Gespeicherte Backups", String(st.backups), d.share ? `auf ${d.share}` : "im Ziel " + d.path, null, "stack"),
         stat("Speicherplatz im Ziel", fmtBytes(d.free) + " frei", `von ${fmtBytes(d.total)}`, h("div", { class: "bar" }, h("i", { style: `width:${used}%` })), "hdd"),
-        stat("Zeitplan", st.schedule_enabled && st.next_run ? fmtDate(st.next_run) : "Aus", st.schedule_enabled ? "nächster Lauf" : "Automatische Backups sind deaktiviert", null, "gear")),
-      pv ? sourcesView(pv, cfgNow, st, inv) : null);
+        rescue ? null : stat("Zeitplan", st.schedule_enabled && st.next_run ? fmtDate(st.next_run) : "Aus", st.schedule_enabled ? "nächster Lauf" : "Automatische Backups sind deaktiviert", null, "gear")),
+      pv && !rescue ? sourcesView(pv, cfgNow, st, inv) : null);
   },
 
   async backup() {

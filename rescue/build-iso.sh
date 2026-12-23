@@ -1,12 +1,13 @@
 #!/bin/sh
 # Baut das bootbare Rescue-ISO (Alpine Linux + Unraid Backup Manager) mit Docker.
 # Läuft auf jedem Rechner mit Docker (Linux/macOS/Windows-WSL). Dauer ca. 5–15 Min.
-# Ergebnis: rescue/out/alpine-ubrescue-*.iso  ->  einfach auf den Ventoy-Stick kopieren.
+# Zeitzone: Europe/Berlin, abweichend z. B.  UB_TZ=Europe/Vienna sh rescue/build-iso.sh
+# Ergebnis: rescue/out/alpine-unraidrescue-*.iso  ->  einfach auf den Ventoy-Stick kopieren.
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 mkdir -p "$HERE/out"
-docker run --rm --platform linux/amd64 -v "$ROOT:/src:ro" -v "$HERE/out:/out" alpine:3.20 sh -ec '
+docker run --rm --platform linux/amd64 -e UB_TZ="${UB_TZ:-Europe/Berlin}" -v "$ROOT:/src:ro" -v "$HERE/out:/out" alpine:3.20 sh -ec '
   apk add --no-cache alpine-sdk alpine-conf apk-tools xorriso squashfs-tools mtools dosfstools \
       syslinux grub grub-efi git sudo curl bzip2 unzip >/dev/null
   # restic und rclone in festgelegter Version mit Prüfsumme (amd64)
@@ -25,7 +26,7 @@ docker run --rm --platform linux/amd64 -v "$ROOT:/src:ro" -v "$HERE/out:/out" al
   cp /src/rescue/mkimg.unraidrescue.sh /src/rescue/genapkovl-unraidrescue.sh /home/build/aports/scripts/
   chown build /home/build/aports/scripts/*unraidrescue.sh
   mkdir -p /home/build/iso && chown build /home/build/iso
-  su build -c "cd /home/build/aports/scripts && UB_SRC=/src/app UB_BIN=/tmp/ub-bin sh ./mkimage.sh --tag 3.20 --outdir /home/build/iso \
+  su build -c "cd /home/build/aports/scripts && UB_TZ=$UB_TZ UB_SRC=/src/app UB_BIN=/tmp/ub-bin sh ./mkimage.sh --tag 3.20 --outdir /home/build/iso \
       --arch x86_64 --profile unraidrescue \
       --repository https://dl-cdn.alpinelinux.org/alpine/v3.20/main \
       --repository https://dl-cdn.alpinelinux.org/alpine/v3.20/community"
