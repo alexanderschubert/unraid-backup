@@ -79,6 +79,9 @@ nav a.on{background:var(--accent-soft);color:var(--accent)}
 nav a.on::before{content:"";position:absolute;left:-14px;top:9px;bottom:9px;width:4px;border-radius:0 4px 4px 0;background:var(--accent)}
 .side-foot{margin-top:auto;padding:12px 6px 0;border-top:1px solid var(--line)}
 .side-foot .mode{font-size:12px;color:var(--muted);margin-bottom:10px;display:flex;gap:8px;align-items:center}
+.powerbtns{display:flex;flex-direction:column;gap:6px;margin-bottom:10px}.powerbtns .btn{justify-content:center;gap:8px}
+.bye{position:fixed;inset:0;z-index:60;background:var(--bg);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:24px}
+.bye>svg{width:56px;height:56px;fill:none;stroke:var(--accent);stroke-width:2;stroke-linecap:round;stroke-linejoin:round}.bye h1,.bye p{margin:0;max-width:560px}.bye .spin{width:40px;height:40px}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 22%,transparent)}
 .theme{display:flex;background:var(--panel2);border-radius:11px;padding:3px;gap:2px}
 .theme button{flex:1;border:0;background:none;padding:6px 0;border-radius:8px;cursor:pointer;color:var(--muted);display:grid;place-items:center}
@@ -212,6 +215,7 @@ input[type=checkbox]{width:18px;height:18px;accent-color:var(--accent);cursor:po
   .side-foot{margin:0 0 0 auto;border:0;padding:0}
   nav{flex-direction:row}
   nav a span{display:none}
+  .side-foot{display:flex;align-items:center;gap:8px}.powerbtns{flex-direction:row;margin:0}.powerbtns .btn span{display:none}
   nav a.on::before{display:none}
   .jobbar{left:0}
   .hero{flex-direction:column;align-items:flex-start}

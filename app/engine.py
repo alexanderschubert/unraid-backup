@@ -301,6 +301,7 @@ class Job:
 class JobManager:
     def __init__(self):
         self.current = None
+        self.closed = False           # True = System fährt gerade herunter, keine neuen Aufträge
         self.on_finish = None          # Callback(job), wird nach Abschluss in eigenem Thread aufgerufen
         self.on_start = None           # Callback(job), wird beim Start in eigenem Thread aufgerufen
         self._lock = threading.Lock()
@@ -315,9 +316,16 @@ class JobManager:
     def busy(self):
         return self.current is not None and self.current.state == "running"
 
+    def close(self):
+        """Sperrt neue Aufträge vor dem Herunterfahren. Läuft gerade einer: Busy."""
+        with self._lock:
+            if self.busy() or self.closed:
+                raise Busy()
+            self.closed = True
+
     def start(self, kind, title, fn):
         with self._lock:
-            if self.busy():
+            if self.busy() or self.closed:
                 raise Busy()
             job = Job(kind, title)
             self.current = job

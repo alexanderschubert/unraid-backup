@@ -202,6 +202,9 @@ startet die GUI **automatisch im Vollbild auf dem Bildschirm des Servers** (Kios
 Tastaturlayout). Zusätzlich ist sie im Netz unter `http://<ip>:8787` erreichbar. Benötigt ca. 4 GB RAM. Dasselbe ISO lässt sich mit `dd`/Balena Etcher auch
 direkt auf einen eigenen Stick schreiben.
 
+**Beenden:** Links unten gibt es **Neu starten** und **Ausschalten**, auch vom Browser im Netz aus. Eingebundene Laufwerke werden vorher
+gelöst und alle Daten fertig geschrieben. Ein kurzer Druck auf die Einschalttaste am Gehäuse fährt ebenfalls sauber herunter.
+
 **Variante B – ohne ISO-Bau:** Den Ordner `app/` auf die Daten-Partition des Ventoy-Sticks legen,
 ein beliebiges Linux-Live-ISO mit Python 3 (z. B. *SystemRescue*) daneben legen, davon booten und:
 
