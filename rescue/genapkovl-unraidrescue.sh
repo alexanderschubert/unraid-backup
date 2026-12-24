@@ -91,6 +91,7 @@ rc_add syslog boot
 rc_add udev-postmount default
 rc_add dbus default
 rc_add local default
+rc_add acpid default    # Einschalttaste am Gehäuse fährt sauber herunter
 
 rc_add mount-ro shutdown
 rc_add killprocs shutdown

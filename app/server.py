@@ -19,6 +19,7 @@ import auth  # noqa: E402
 import gaps  # noqa: E402
 import notify  # noqa: E402
 import plans  # noqa: E402
+import power  # noqa: E402
 import runs  # noqa: E402
 import targets as T  # noqa: E402
 from netmount import HOST_RE, validate_share, share_source, mounted_source, mount_network  # noqa: E402
@@ -1053,6 +1054,18 @@ class Handler(BaseHTTPRequestHandler):
             os.makedirs(p, exist_ok=True)
             return self._send(200, {"ok": True})
         if MODE == "rescue":
+            if path == "power" and method == "POST":
+                action = body.get("action")
+                if action not in power.ACTIONS or body.get("confirm") is not True:
+                    raise ValueError("Unbekannte Aktion oder Bestätigung fehlt")
+                JOBS.close()                                  # läuft noch ein Auftrag: 409, es passiert nichts
+                try:
+                    power.prepare(T.MOUNT_ROOT)
+                    power.execute(action)
+                except Exception:
+                    JOBS.closed = False
+                    raise
+                return self._send(200, {"ok": True})
             if path == "disks" and method == "GET":
                 return self._send(200, list_block_devices())
             if path == "mount" and method == "POST":

@@ -72,6 +72,8 @@ const ICONS = {
   disk: '<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="15" r="1"/><path d="M12 15h6"/>',
   book: '<path d="M4 5a2 2 0 0 1 2-2h13v16H6a2 2 0 0 0-2 2z"/><path d="M4 21V5"/>',
   out: '<path d="M9 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h4"/><path d="M16 8l4 4-4 4M20 12H9"/>',
+  power: '<path d="M12 3v9"/><path d="M6.6 6.6a8 8 0 1 0 10.8 0"/>',
+  again: '<path d="M20 11a8 8 0 1 0-2.3 6.3"/><path d="M20 4v7h-7"/>',
   chev: '<path d="M15 6l-6 6 6 6"/>',
   list: '<path d="M5 4h14v16H5z"/><path d="M9 9h6M9 13h6M9 17h3"/>',
 };
@@ -100,10 +102,40 @@ function renderFoot() {
       try { await api("POST", "logout"); } catch (e) { /* trotzdem neu laden */ }
       location.replace("/");
     } }, icon("out"), h("span", {}, "Abmelden")) : null,
+    S.status?.mode === "rescue" ? h("div", { class: "powerbtns" },
+      h("button", { class: "btn sm", title: "Neu starten", "aria-label": "Neu starten", onclick: () => askPower("reboot") }, icon("again"), h("span", {}, "Neu starten")),
+      h("button", { class: "btn sm", title: "Ausschalten", "aria-label": "Ausschalten", onclick: () => askPower("poweroff") }, icon("power"), h("span", {}, "Ausschalten"))) : null,
     h("button", { class: "collapse", title: slim() ? "Seitenleiste ausklappen" : "Seitenleiste einklappen", onclick: () => setSlim(!slim()) }, icon("chev"), h("span", {}, "Einklappen")),
     h("div", { class: "theme", role: "group", "aria-label": "Erscheinungsbild" },
       [["auto", "auto", "Automatisch"], ["light", "sun", "Hell"], ["dark", "moon", "Dunkel"]].map(([v, ic, label]) =>
         h("button", { class: t === v ? "on" : "", title: label, "aria-label": label, onclick: () => setTheme(v) }, icon(ic)))));
+}
+
+// Rescue-System beenden: erst nachfragen, dann eine Schlussseite zeigen (der Server ist danach weg)
+function askPower(action) {
+  const off = action === "poweroff", word = off ? "Ausschalten" : "Neu starten";
+  modal((box, close) => {
+    if (S.job?.state === "running") {
+      box.append(h("h2", {}, "Es läuft noch ein Auftrag"),
+        h("p", { class: "muted" }, `„${S.job.title}“ ist noch nicht fertig. Warte bis zum Ende oder brich den Auftrag unten in der Leiste ab.`),
+        h("div", { class: "row" }, h("span", { class: "spacer" }), h("button", { class: "btn primary", onclick: close }, "Verstanden")));
+      return;
+    }
+    box.append(h("h2", {}, off ? "Server ausschalten?" : "Server neu starten?"),
+      h("p", { class: "muted" }, off ? "Eingebundene Laufwerke werden vorher sauber gelöst." : "Eingebundene Laufwerke werden vorher sauber gelöst. Danach startet der Server vom eingestellten Boot-Medium. Soll Unraid starten, zieh den Rescue-Stick ab, sobald der Bildschirm schwarz wird."),
+      h("p", { class: "muted" }, "Die hier eingetragenen Ziele und Passwörter vergisst das Rescue-System dabei. Deine Backups und alles Wiederhergestellte bleiben erhalten."),
+      h("div", { class: "row" }, h("span", { class: "spacer" }), h("button", { class: "btn", onclick: close }, "Abbrechen"),
+        h("button", { class: "btn primary", onclick: async () => {
+          const show = (title, text, spin) => {
+            const back = h("div", { class: "bye" }, spin ? h("div", { class: "spin" }) : icon(off ? "power" : "again"), h("h1", {}, title), h("p", { class: "muted" }, text));
+            $("#modal-root").replaceChildren(back);
+          };
+          show("Daten werden fertig geschrieben …", "Bitte den Stick noch nicht abziehen. Nach einer großen Wiederherstellung kann das einige Minuten dauern.", true);
+          try { await api("POST", "power", { action, confirm: true }); } catch (e) { close(); toast(e.message, true); return; }
+          S.leaving = true;
+          show(off ? "Der Server schaltet sich aus" : "Der Server startet neu", off ? "Sobald er aus ist, kannst du den Rescue-Stick abziehen." : "Soll Unraid starten, zieh den Rescue-Stick ab, sobald der Bildschirm schwarz wird.");
+        } }, word)));
+  });
 }
 
 const MANIFESTS = new Map();                 // Backup-Name -> Manifest (ein Lauf ändert sich nie)
@@ -178,6 +210,7 @@ async function render() {
 
 /* ---------------------------------------------------------------- job bar */
 async function pollJob() {
+  if (S.leaving) return;                      // Rescue-System fährt herunter
   try {
     const j = await get("job?since=" + S.logNext);
     const prevState = S.job?.state, prevId = S.job?.id;
