@@ -35,4 +35,4 @@ jobs:
         run: python3 tests/test_auth.py
 
       - name: Zeitpläne je Quelle
-        run: python3 tests/test_plans.py && python3 tests/test_stop.py && python3 tests/test_zeit.py && python3 tests/test_gaps.py
+        run: python3 tests/test_plans.py && python3 tests/test_stop.py && python3 tests/test_zeit.py && python3 tests/test_gaps.py && python3 tests/test_power.py
